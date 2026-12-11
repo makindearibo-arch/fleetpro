@@ -240,8 +240,10 @@ const suggestDecimal=(open,close,maxHours)=>{for(const d of [10,100,1000]){const
 // tank in the order their readings were saved, and when two were logged on one
 // day that day's drop is shared between them by their expected burn (hours x
 // usual rate), so each one's L/hr stays meaningful and Used - Expected = the
-// gap. openEst = the tank level the reading measured from; tfL = the transfers
-// counted on it (signed: out is negative); tank = its tank key.
+// gap. openEst = the tank level the reading measured from (on a shared day: the
+// tank's level BEFORE the day, for every reading of it); tfL = the transfers
+// counted on it (signed: out is negative); tank = its tank key; tankDay (shared
+// days only) = {gens, open, added, tf, close, used} for the whole tank that day.
 // An oven's diesel is spread over the bread batches AND the pans it fired; a pan
 // fired counts like a batch (Makinde, 2026-10-14), so its rate is litres per
 // (batches + pans). Readings from before pans were recorded have only batches.
@@ -316,17 +318,24 @@ const withTankUsed=(readings,transfers,generators,baselines)=>{
       res.set(r,{usedL,days,tank:k,tfL:tf,openEst:openEst==null?null:Math.round(openEst),levelEst:est==null?null:Math.round(est)});});
     // two of the store's generators logged on one day: share the day's drop by expected burn
     if(k.startsWith("gens:")){const day={};arr.forEach(r=>{(day[r.date]=day[r.date]||[]).push(r);});
-      Object.values(day).forEach(rs=>{if(rs.length<2)return;const o=rs.map(r=>res.get(r));if(o.some(x=>x.usedL==null))return;
+      Object.values(day).forEach(rs=>{if(rs.length<2)return;const o=rs.map(r=>res.get(r));
+        // Akure 1, Dec 2026: Generator 1 logged at 07:42 then Generator 2 at 07:43 showed Generator 2
+        // "opening" at Generator 1's closing of the SAME day (open = close, yet 117 L used)
+        const day={gens:rs.map(r=>r.generatorId),open:o[0].openEst,close:o[o.length-1].levelEst,
+          added:rs.reduce((a,r)=>a+(r.dieselAdded||0),0),tf:o.reduce((a,x)=>a+(x.tfL||0),0),used:null};
+        o.forEach(x=>{x.openEst=day.open;x.day=day;});
+        if(o.some(x=>x.usedL==null))return;
+        day.used=o.reduce((a,x)=>a+x.usedL,0);
         const w=rs.map((r,j)=>{const g=gm.get(r.generatorId);const hh=r.hoursRun*meterScaleOf(g);return(hh>0&&hh<=48*o[j].days)?hh*(bl[r.generatorId]||(g&&g.tank?g.tank/10:15)):0;});
         const W=w.reduce((a,x)=>a+x,0);if(!(W>0))return;
-        const tot=o.reduce((a,x)=>a+x.usedL,0);let left=tot;
-        o.forEach((x,j)=>{const u=j===o.length-1?left:Math.round(tot*w[j]/W);left-=u;x.usedL=u;});});}
+        const tot=day.used;let left=tot;
+        o.forEach((x,j)=>{const u=(j===o.length-1?left:Math.round(tot*w[j]/W))||0;left-=u;x.usedL=u;});});}
   });
   return (readings||[]).map(r=>{const x=res.get(r);const g=gm.get(r.generatorId);const kh=isKhGen(g);
     const h=kh?Math.round(r.hoursRun*meterScaleOf(g)*100)/100:r.hoursRun;const u=x.usedL;
     // a kilo-hour meter moves in 10-hour steps: a day's L/hr means nothing (judged by month, khMonths)
     const rateL=(u==null||u<0||kh)?null:ovenUnits(r)>0?Math.round(u/ovenUnits(r)*100)/100:(h>0&&h<=48*x.days)?Math.round(u/h*100)/100:null;
-    return{...r,usedL:u,rateL,levelEst:x.levelEst,openEst:x.openEst,tfL:x.tfL,tank:x.tank,...(kh?{hoursRun:h,meterKh:true}:{})};});
+    return{...r,usedL:u,rateL,levelEst:x.levelEst,openEst:x.openEst,tfL:x.tfL,tank:x.tank,...(x.day?{tankDay:x.day}:{}),...(kh?{hoursRun:h,meterKh:true}:{})};});
 };
 // Grid (NEPA) power, from the power on/off log (power_periods). Times and
 // days are NIGERIAN (WAT = UTC+1, no daylight saving) for every viewer: the
@@ -5431,7 +5440,9 @@ function DieselMgmtPage({dieselPurchases:_dp,setDieselPurchases,dieselDistributi
             <td style={tc}>{openMap[r.id]!=null?openMap[r.id].toLocaleString():"-"}</td>
             <td style={{...tc,fontWeight:600}}>{r.dieselLevelActual!=null?r.dieselLevelActual.toLocaleString():"-"}</td>
             <td style={tc}>{r.dieselAdded?r.dieselAdded.toLocaleString():"-"}</td>
-            <td style={{...tc,fontWeight:600}}>{usedOf(r)!=null?usedOf(r).toLocaleString():"-"}</td>
+            <td style={{...tc,fontWeight:600}}>{usedOf(r)!=null?usedOf(r).toLocaleString():"-"}{r.tankDay&&(()=>{const d=r.tankDay,others=d.gens.filter(id=>id!==r.generatorId).map(genName).join(" and ");const n=v=>v!=null?Math.round(v).toLocaleString()+" L":"?";
+              const sum=d.used!=null?n(d.open)+(d.added?" + "+n(d.added)+" received":"")+(d.tf?(d.tf<0?" - "+n(-d.tf)+" moved out":" + "+n(d.tf)+" moved in"):"")+" - "+n(d.close)+" left = "+n(d.used)+" used":"";
+              return <div title={others+" was also logged on "+r.date+" - both draw from the one tank."+(sum?" The tank that day: "+sum+", shared by the hours each generator ran: this one ran "+(r.hoursRun?r.hoursRun.toFixed(1):"0")+" h, so "+n(usedOf(r))+".":"")} style={{fontSize:10,fontWeight:400,color:"#8D8D8D",whiteSpace:"nowrap",cursor:"help"}}>shared tank{d.used!=null?" ("+n(d.used)+" that day)":""}</div>;})()}</td>
             <td style={{...tc,color:txOf(r)>0?"#8A3FFC":"#8D8D8D",fontWeight:txOf(r)>0?600:400}} title={txNote(r)}>{txOf(r)>0?txOf(r).toLocaleString()+" L":"-"}</td>
             <td style={{...tc,color:"#8D8D8D"}}>{expectedOf(r)!=null?expectedOf(r).toLocaleString():"-"}</td>
             <td style={{...tc,fontWeight:r.batchesProduced!=null?600:400,color:r.batchesProduced!=null?"#8B5CF6":"#161616"}}>{r.batchesProduced!=null?r.batchesProduced.toLocaleString():"-"}</td>
