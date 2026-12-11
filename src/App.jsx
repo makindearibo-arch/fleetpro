@@ -85,6 +85,18 @@ const activeTanks=(store,generators,readings)=>{const all=(generators||[]).filte
   const used=new Set((readings||[]).filter(r=>r.storeLoc===store&&r.date>=cut).map(r=>r.generatorId));const act=all.filter(g=>used.has(g.id));
   const list=(act.length?act:all).slice().sort((a,b)=>(a.assetType==="oven")-(b.assetType==="oven"));
   return list.filter((g,i)=>g.assetType==="oven"||list.findIndex(x=>x.assetType!=="oven")===i);};
+// Two or more of a store's generators IN USE on its one tank (a reading in the
+// last 30 days, or on the day being logged): Akure 1, Ikare CR and Oye Bakery in
+// Dec 2026. The Diesel Log takes them TOGETHER -- the tank level once and an
+// hour meter per generator -- because typing the level on each generator's
+// reading let the two disagree (Akure 1, 5 Dec 2026: 500 L on one, 250 L on the
+// other). Not for a 10-hour-step (Kh) meter, which is checked by month.
+const sharedTankGens=(store,generators,readings,date)=>{
+  const gens=(generators||[]).filter(g=>g.loc===store&&g.assetType!=="oven");if(gens.length<2)return[];
+  const cut=ngDate(Date.now()-30*864e5);
+  const use=new Set((readings||[]).filter(r=>r.storeLoc===store&&(r.date>=cut||r.date===date)).map(r=>r.generatorId));
+  const list=gens.filter(g=>use.has(g.id)).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  return(list.length>=2&&!list.some(isKhGen))?list:[];};
 const defaultTankOf=(store,generators)=>((generators||[]).find(g=>g.loc===store&&g.assetType!=="oven")||(generators||[]).find(g=>g.loc===store)||{}).id||null;
 // the tank an incoming store transfer is counted on: the one the receiver chose, else the store's main tank
 const transferTankOf=(t,generators)=>(t.destId&&(generators||[]).some(g=>g.id===t.destId&&g.loc===t.destStore))?t.destId:defaultTankOf(t.destStore,generators);
@@ -1934,6 +1946,11 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
   // Second generator support
   const [hasSecondGen,setHasSecondGen]=useState(false);
   const [showHistory,setShowHistory]=useState(false);
+  // One tank, two or more generators (sharedTankGens): logged together
+  const [tankGens,setTankGens]=useState([]);     // generator ids being logged together ([] = one asset at a time)
+  const [tankStore,setTankStore]=useState("");
+  const [tankRows,setTankRows]=useState({});     // genId -> {open, close, off, photo, preview}
+  const [tankEdit,setTankEdit]=useState(false);  // a reading of that day was already saved
 
   const userStore=user?.store_location||"";
   const isStoreStaff=user?.role==="Store Staff";
@@ -2406,6 +2423,157 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
     setSaving(false);
   };
 
+  // ---- One tank, two or more generators: the level once, a meter each ----
+  const setTR=(id,patch)=>setTankRows(prev=>({...prev,[id]:{...(prev[id]||{}),...patch}}));
+  const handleTankGenPhoto=(id,e)=>{const file=e.target.files?.[0];if(!file)return;const reader=new FileReader();reader.onload=ev=>setTR(id,{photo:file,preview:ev.target.result});reader.readAsDataURL(file);};
+  const tankRateOf=(gid)=>{const b=genBaselines?.find(x=>x.generator_id===gid)?.avg_litres_per_hour;if(b)return b;const gg=generators.find(x=>x.id===gid);return gg?.tank?gg.tank/10:15;};
+  const numOrNull=v=>(v!==""&&v!=null&&!isNaN(parseFloat(v)))?parseFloat(v):null;
+  // one generator's part of the tank entry: what was saved that day, its meter,
+  // and whether it is written (saved earlier and past the edit window = kept as is)
+  const tankRow=(g)=>{const ex=existingForGenDate(g.id)||null;const t=tankRows[g.id]||{};const own=getPrevReading(g.id);
+    const meter=own?.genHoursClosing!=null;   // its meter is on record: closing (or "didn't run") required
+    const open=meter?own.genHoursClosing:numOrNull(t.open);
+    const close=t.off?open:numOrNull(t.close);
+    const hrs=(open!=null&&close!=null)?close-open:null;
+    return{g,ex,t,own,meter,open,close,hrs,write:!ex||checkEditWindow(ex).canEdit};};
+  // The tank's day: the level before the day + accepted deliveries / transfers in
+  // - transfers out - the level now = what the generators used, against what
+  // their hours explain (hours x each one's usual rate). The same check as one
+  // generator's reading (20% AND >= 25 L), judged once for the day.
+  const tankCalc=(rows,level)=>{
+    const g0=rows[0].g;const store=g0.loc||userStore||"";const key=tankOfGen(g0.id);
+    const prev=getPrevTankReading(g0.id);const prevLevel=prev?.dieselLevelActual!=null?prev.dieselLevelActual:null;
+    const added=(dieselDistributions||[]).filter(d=>d.storeLoc===store&&d.date===entryDate&&d.confirmed).reduce((s,d)=>s+(d.litres||0),0)
+      +(dieselTransfers||[]).filter(t=>isIncoming(t,store)&&t.date===entryDate&&t.confirmed&&tankK(transferTankOf(t,generators),store)===key).reduce((s,t)=>s+(t.litres||0),0);
+    const out=(dieselTransfers||[]).filter(t=>t.date===entryDate&&tankK(t.sourceGenId,t.storeLoc)===key).reduce((s,t)=>s+(t.litres||0),0);
+    rows.forEach(x=>{const h=x.write?x.hrs:(x.ex.hoursRun||0);x.h=h;x.rate=tankRateOf(x.g.id);x.th=h>0?h*x.rate:0;});
+    const theo=rows.reduce((s,x)=>s+x.th,0);
+    let gap=null,flag=false;
+    if(level!=null&&prevLevel!=null&&theo>0){gap=level-(prevLevel+added-out-theo);flag=Math.abs(gap)/theo*100>20&&Math.abs(gap)>=25;}
+    return{store,key,prev,prevLevel,added,out,theo,gap,flag,used:(level!=null&&prevLevel!=null)?prevLevel+added-out-level:null};};
+  const openTank=(store,gens)=>{
+    const init={};const exs=[];
+    gens.forEach(g=>{const ex=existingForGenDate(g.id);if(ex)exs.push(ex);const own=getPrevReading(g.id);const meter=own?.genHoursClosing!=null;
+      const off=!!(ex&&ex.genHoursClosing!=null&&ex.genHoursOpening!=null&&ex.genHoursClosing===ex.genHoursOpening);
+      init[g.id]={open:(!meter&&ex?.genHoursOpening!=null)?String(ex.genHoursOpening):"",close:(ex?.genHoursClosing!=null&&!off)?String(ex.genHoursClosing):"",off,photo:null,preview:ex?.genPhotoUrl||""};});
+    const lv=exs.find(r=>r.dieselLevelActual!=null);const nh=exs.find(r=>r.nepaHours);
+    setEditingId(null);setSelGen("");setTankGens(gens.map(g=>g.id));setTankStore(store);setTankRows(init);
+    setDieselLevel(lv?String(lv.dieselLevelActual):"");setTankPhoto(null);setTankPreview((exs.find(r=>r.dieselLevelPhotoUrl)||{}).dieselLevelPhotoUrl||"");
+    setNotes((exs.find(r=>r.notes)||{}).notes||"");setNepaHours(nh?String(nh.nepaHours):"");
+    setTankEdit(exs.length===gens.length);setMsg("");setStep("tank");};   // all saved already = an edit
+  const handleSaveTank=async()=>{
+    const gens=tankGens.map(id=>generators.find(x=>x.id===id)).filter(Boolean);if(gens.length<2)return;
+    if(lockInfo.locked){setMsg("Cannot save: "+lockInfo.reason);return;}
+    const rows=gens.map(tankRow);const writes=rows.filter(x=>x.write);const fixed=rows.filter(x=>!x.write);
+    if(!writes.length){setMsg("Nothing to save: these readings can no longer be changed here. Contact a Fleet Manager or Super Admin.");return;}
+    const lockedLv=fixed.find(x=>x.ex.dieselLevelActual!=null);
+    if(!lockedLv&&numOrNull(dieselLevel)==null){setMsg("Type the tank level (litres).");return;}
+    const level=lockedLv?lockedLv.ex.dieselLevelActual:(parseFloat(dieselLevel)||null);
+    for(const x of writes){
+      const nm=x.g.name;
+      if(x.meter&&x.close==null){setMsg(`Type ${nm}'s closing hours, or tick "Didn't run today".`);return;}
+      if(!x.meter&&x.close!=null&&x.open==null){setMsg(`${nm} has no hour meter reading on record yet - type its opening hours too (or leave both empty if it has no working hour meter).`);return;}
+      if(x.open!=null&&x.close!=null&&x.close<x.open){setMsg(`Error: ${nm}'s closing hours (${x.close.toLocaleString()}) cannot be below its opening hours (${x.open.toLocaleString()}) - the meter can't run backwards. Check the reading.`);return;}
+      if(x.open!=null&&x.close!=null){
+        const gd=x.own?.date?Math.max(1,Math.round((new Date(entryDate+"T00:00:00Z")-new Date(x.own.date+"T00:00:00Z"))/864e5)):1;const mx=48*gd;
+        if(x.close-x.open>mx){const fix=suggestDecimal(x.open,x.close,mx);
+          setMsg(`Error: ${nm}'s closing hours (${x.close.toLocaleString()}) are ${Math.round(x.close-x.open).toLocaleString()} hours after opening (${x.open.toLocaleString()}). A generator cannot run that long in ${gd} day${gd>1?"s":""}.${fix!=null?` Did you mean ${fix}? It looks like a missing decimal point.`:" Check the reading."} If the meter was replaced, ask an admin.`);return;}
+      }
+    }
+    const newRows=writes.filter(x=>!x.ex);
+    if(isBackdated&&requirePhotoBackdated&&newRows.length){
+      const need=newRows.filter(x=>x.hrs>0&&!x.t.photo);
+      if(need.length){setMsg(`A photo of ${need.map(x=>x.g.name).join(" and ")}'s hour meter is required for a backdated entry.`);return;}
+      if(!newRows.some(x=>x.t.photo)&&!tankPhoto){setMsg("A photo is required for a backdated entry - take the tank photo.");return;}
+    }
+    const c=tankCalc(rows,level);
+    // Questions -- OK saves anyway (the same ones a single generator's reading asks)
+    const pend=(dieselDistributions||[]).filter(d=>d.storeLoc===c.store&&d.date===entryDate&&!d.confirmed);
+    if(pend.length){const pl=pend.reduce((s,d)=>s+(d.litres||0),0);
+      if(!confirm(`${pl.toLocaleString()} L was delivered to your store on ${entryDate} but has not been accepted yet, so it will NOT be added to this reading. Tap the green Accept button to include it.\n\nSave the reading without it anyway?`))return;}
+    if(newRows.length){
+      const gPrev=c.prev;
+      if(gPrev&&!rows.some(x=>x.ex)){
+        const gapDays=Math.round((new Date(entryDate)-new Date(gPrev.date))/86400000);
+        if(gapDays>1){
+          const gapL=(dieselDistributions||[]).filter(d=>d.storeLoc===c.store&&d.date>gPrev.date&&d.date<entryDate).reduce((s,d)=>s+(d.litres||0),0);
+          let m=`The last reading for this tank was ${gPrev.date} - you are skipping ${gapDays-1} day(s). This entry will lump ${gapDays} days of usage into one reading.`;
+          m+=gapL>0?`\n\nIMPORTANT: ${gapL.toLocaleString()} L was delivered on the skipped day(s) and will NOT be counted anywhere. Log the missed day(s) first (change the Reading Date at the top) and accept the delivery there.`:`\n\nBetter: log the missed day(s) first using the Reading Date picker.`;
+          if(!confirm(m+`\n\nSave this reading anyway?`))return;
+        }
+      }
+      // a generator not logged for a day while the tank was: its hours since then all land today
+      for(const x of newRows){const own=x.own;if(!own||!gPrev||own.genHoursClosing==null||x.close==null)continue;
+        const ownGap=Math.round((new Date(entryDate)-new Date(own.date))/86400000);const ranH=x.close-own.genHoursClosing;
+        if(ownGap>1&&gPrev.date>own.date&&ranH>0){
+          const sk=ownGap-1,days=sk>1?`the ${sk} skipped days`:"the skipped day";const h=(Math.round(ranH*100)/100).toLocaleString();
+          if(!confirm(`${x.g.name} was last logged on ${own.date} (${sk} day${sk>1?"s":""} skipped), but the tank was read since then. Its hour meter has moved ${h} h since ${own.date}.\n\nIf ${x.g.name} ran on ${days}, all ${h} h will count on ${entryDate}, while the diesel it burned was already taken off the tank on ${days} - today will look like it used too little, and ${sk>1?"those days":"that day"} too much.\n\nBetter: add ${x.g.name} to ${days} first (change the Reading Date at the top and open the tank). If ${x.g.name} did not run on ${days}, save anyway.\n\nSave this reading anyway?`))return;
+        }
+      }
+    }
+    if(level!=null&&c.prevLevel!=null){
+      const rise=level-c.prevLevel-c.added;const drop=c.prevLevel+c.added-c.out-level;
+      const pendingToday=pend.length>0||(dieselTransfers||[]).some(t=>isIncoming(t,c.store)&&t.date===entryDate&&!t.confirmed);
+      const fromTo=`${c.prevLevel.toLocaleString()} L on ${c.prev?.date||"the last reading"} to ${level.toLocaleString()} L`;
+      const noMeter=writes.filter(x=>x.close==null).map(x=>x.g.name);
+      let q=null;
+      if(rise>100&&!pendingToday){
+        q=`The tank level went UP by ${Math.round(rise).toLocaleString()} L (from ${fromTo}), but no delivery has been accepted for ${entryDate}.\n\n- If diesel arrived, accept the delivery first, then save.\n- If the level is a typo, press Cancel and correct it.\n\nPress OK only if ${level.toLocaleString()} L is right.`;
+      }else if(drop>c.theo+Math.max(150,2*c.theo)){
+        q=`The tank level went DOWN by ${Math.round(drop).toLocaleString()} L (from ${fromTo}), but ${c.theo>0?`the generators' hours only explain about ${Math.round(c.theo).toLocaleString()} L`:"the hour meters show no running"}${noMeter.length?` (${noMeter.join(", ")}: no hour meter reading)`:""}${c.out>0?` (and ${Math.round(c.out).toLocaleString()} L was transferred out)`:""}.\n\n- If the level is a typo, press Cancel and correct it.\n- If it is right, press OK.${c.theo>0?" The reading will be flagged for review.":""}\n\nIs ${level.toLocaleString()} L correct?`;
+      }
+      if(q&&!confirm(q))return;
+    }
+    setSaving(true);setMsg("");
+    try{
+      // a second phone may have saved one of them since this page loaded
+      for(const x of newRows){let dup=null;try{const{data}=await supabase.from("diesel_readings").select("id").eq("generator_id",x.g.id).eq("date",entryDate).limit(1);if(data&&data.length)dup=data[0];}catch(e){}
+        if(dup){setMsg(`Already saved: ${x.g.name} already has a reading for ${entryDate} (from another phone). Refresh the page, then open the tank again.`);setSaving(false);return;}}
+      const upTank=await uploadMeterPhoto(tankPhoto,"diesel-tank",c.store);
+      const ups={};for(const x of writes)ups[x.g.id]=await uploadMeterPhoto(x.t.photo||null,"diesel-readings",x.g.id);
+      const failed=[...(upTank.error?[["tank photo",upTank]]:[]),...writes.filter(x=>ups[x.g.id].error).map(x=>[x.g.name+" meter photo",ups[x.g.id]])];
+      if(failed.length){const why=failed.map(f=>f[0]+" - "+f[1].error).join("; ");setMsg("Photo upload failed: "+why);
+        if(!confirmWithoutPhoto(failed.length>1?"photos":failed[0][0],why)){setSaving(false);return;}}
+      const pwSave=powerReady?powerOnDay(powerPeriods,c.store,entryDate):{count:0};
+      const nHours=pwSave.count>0?pwSave.hours:(parseFloat(nepaHours)||0);
+      // the day's gap shared by expected burn, flagged ONCE (on the generator that should have burned most)
+      const lead=rows.reduce((a,x)=>x.th>a.th?x:a,rows[0]);
+      rows.forEach(x=>{x.disc=(c.gap!=null&&x.th>0)?Math.round(c.gap*x.th/c.theo):null;x.flag=!!(c.flag&&x===lead);});
+      // the day's deliveries count ONCE for the tank: all on one written reading
+      const toAdd=Math.max(0,c.added-fixed.reduce((s,x)=>s+(x.ex.dieselAdded||0),0));
+      const addOn=writes.reduce((a,x)=>x.th>a.th?x:a,writes[0]);
+      for(const x of writes){
+        const rec=fromDR({
+          generatorId:x.g.id,storeLoc:c.store,date:entryDate,
+          genHoursOpening:x.open,genHoursClosing:x.close,
+          dieselLevelActual:level,dieselLevelTheoretical:x.th>0?Math.round(x.th):null,
+          dieselAdded:x===addOn?toAdd:0,consumptionLitres:x.th>0?Math.round(x.th):null,consumptionRate:x.rate,
+          genPhotoUrl:x.t.photo?ups[x.g.id].url:(x.ex?.genPhotoUrl||""),genSource:x.t.photo?"photo":(x.ex?.genSource||"manual"),
+          dieselLevelPhotoUrl:tankPhoto?upTank.url:(x.ex?.dieselLevelPhotoUrl||tankPreview||""),
+          aiReadings:x.ex?.aiReadings||null,aiConfidence:x.ex?.aiConfidence||null,
+          nepaHours:nHours,nepaMeterOpening:x.ex?.nepaMeterOpening??null,nepaMeterClosing:x.ex?.nepaMeterClosing??null,
+          nepaPhotoUrl:x.ex?.nepaPhotoUrl||"",nepaSource:x.ex?.nepaSource||"manual",
+          discrepancyLitres:x.disc,discrepancyFlag:x.flag,batchesProduced:null,
+          ...(pansReady?{pansFired:null}:{}),
+          submittedBy:x.ex?.submittedBy||user?.uid||null,notes:notes
+        });
+        let saved;
+        if(x.ex){saved=await db.updateDieselReading(x.ex.id,rec);if(saved)setDieselReadings(prev=>prev.map(r=>r.id===x.ex.id?toDR(saved):r));}
+        else{saved=await db.addDieselReading(rec);if(saved)setDieselReadings(prev=>[toDR(saved),...prev]);}
+        if(!saved)throw new Error(`${x.g.name}'s reading was not saved - check your connection and press Submit again.`);
+        if(x.close!=null&&!isBackdated&&x.close!==x.g.hrs){await db.updateGenerator(x.g.id,{hrs:x.close});setGenerators(prev=>prev.map(gg=>gg.id===x.g.id?{...gg,hrs:x.close}:gg));}
+        if(x.close!=null&&!x.ex){const savedOdo=await db.addOdoLog({asset:x.g.id,reading:x.close,date:entryDate,type:x.t.photo?"photo":"manual"});if(savedOdo)setOdoLog(prev=>[...prev,toOdo(savedOdo)]);}
+      }
+      // a reading kept as it is still gets its share of the day's gap
+      for(const x of fixed){if(x.disc!==x.ex.discrepancyLitres||x.flag!==!!x.ex.discrepancyFlag){try{const row=await db.updateDieselReading(x.ex.id,{discrepancy_litres:x.disc,discrepancy_flag:x.flag});if(row)setDieselReadings(prev=>prev.map(r=>r.id===x.ex.id?toDR(row):r));}catch(e){console.error("Same-day gap update:",e);}}}
+      setMsg(c.flag
+        ?`Saved! WARNING: Diesel level discrepancy of ${Math.abs(Math.round(c.gap))}L detected. ${Math.round(c.used).toLocaleString()} L left the tank${c.out>0?" (after transfers)":""}, but the generators' hours explain about ${Math.round(c.theo).toLocaleString()} L.`
+        :`Reading saved for ${writes.map(x=>x.g.name).join(" and ")}.`);
+      setStep("done");
+    }catch(e){setMsg("Error: "+e.message);}
+    setSaving(false);
+  };
+
   const resetForm=()=>{
     setStep("select");setSelGen("");setEditingId(null);setEntryDate(todayStr);
     setInputMode("photo");setPhoto(null);setPreview("");
@@ -2413,6 +2581,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
     setDieselLevel("");setDieselAdded("");setTankPhoto(null);setTankPreview("");setBatches("");setPans("");
     setNepaMode("manual");setNepaHours("");
     setNepaPhoto(null);setNepaPreview("");setNepaMeterOpen("");setNepaMeterClose("");setNotes("");
+    setTankGens([]);setTankStore("");setTankRows({});setTankEdit(false);
   };
 
   // Load existing reading into form for edit
@@ -2455,7 +2624,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
   // Diesel added = admin distributions to this store on the entry date that the
   // store has ACCEPTED. Acceptance is the trigger — a delivery only counts toward
   // the day's reading once accepted (received_confirmed).
-  const storeForEntry=isStoreStaff?userStore:(selectedGen?.loc||"");
+  const storeForEntry=isStoreStaff?userStore:(selectedGen?.loc||tankStore||"");
   const dayDists=(dieselDistributions||[]).filter(d=>d.storeLoc===storeForEntry&&d.date===entryDate);
   // Deliveries count on the generator's reading; an oven at an oven+generator
   // store shows/stores 0 added (must mirror the same rule in handleSave).
@@ -2470,6 +2639,47 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
   const onOtherGen=sameDayOther.reduce((s,r)=>s+(r.dieselAdded||0),0);
   const autoAdded=Math.max(0,(distsCountHere?dayDists.filter(d=>d.confirmed).reduce((s,d)=>s+(d.litres||0),0):0)+dayIncoming.filter(t=>t.confirmed&&selectedGen&&tankK(transferTankOf(t,generators),storeForEntry)===tankOfGen(selectedGen.id)).reduce((s,t)=>s+(t.litres||0),0)-onOtherGen);
   const pendingDists=dayDists.filter(d=>!d.confirmed);
+  // Diesel received on the entry date: deliveries + diesel sent from another store, each with Accept
+  const renderReceived=(total,otherNote)=>(<div style={{marginTop:12,border:"1px solid #E8ECF1",borderRadius:10,overflow:"hidden"}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 12px",background:"#F7F8FC"}}>
+                <div style={{fontSize:12,fontWeight:700}}>Diesel Received Today</div>
+                <div style={{fontSize:14,fontWeight:700,color:total>0?"#24A148":"#8D8D8D"}}>{total>0?total.toLocaleString()+" L":"0 L"}</div>
+              </div>
+              {otherNote}
+              {dayIncoming.map(t=>(<div key={t.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"9px 12px",borderTop:"1px solid #F0F2F5"}}>
+                  <div style={{minWidth:0}}><div style={{fontSize:13,fontWeight:700,color:"#FF832B"}}>{t.litres.toLocaleString()} L</div><div style={{fontSize:10,color:"#8D8D8D"}}>From {t.storeLoc} (moved between stores){t.notes?" - "+t.notes:""}</div></div>
+                  {t.confirmed?<span style={{display:"flex",alignItems:"center",gap:4,fontSize:11,fontWeight:700,color:"#24A148",whiteSpace:"nowrap"}}><Check size={13}/>Accepted{tanksHere.length>1?" - into "+(((generators||[]).find(x=>x.id===transferTankOf(t,generators))||{}).name||"the main tank"):""}</span>
+                    :readOnly?<span style={{fontSize:11,fontWeight:600,color:"#B45309",whiteSpace:"nowrap"}}>Not accepted yet</span>:<AcceptTransferButton t={t} tanks={tanksHere} onAccept={async(tt,tank)=>{try{await acceptStoreTransfer(tt,user,setDieselTransfers,dieselReadings,setDieselReadings,generators,tank);}catch(e){alert("Error: "+e.message);}}}/>}
+                </div>))}
+              {dayDists.length===0&&dayIncoming.length===0
+                ?<div style={{padding:"10px 12px",fontSize:11,color:"#8D8D8D",borderTop:"1px solid #E8ECF1"}}>No admin delivery recorded for this date. Diesel you receive from admin is added here automatically once you accept it.</div>
+                :dayDists.map(d=>{const p=paidFromP(d,dieselPurchases,dieselDistributions,dieselStock);return(
+                  <div key={d.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"9px 12px",borderTop:"1px solid #F0F2F5"}}>
+                    <div style={{minWidth:0}}>
+                      <div style={{fontSize:13,fontWeight:700,color:P}}>{d.litres.toLocaleString()} L</div>
+                      <div style={{fontSize:10,color:"#8D8D8D",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{p?p.supplier:"Admin delivery"}{d.notes?" — "+d.notes:""}</div>
+                    </div>
+                    {d.confirmed
+                      ?<span style={{display:"flex",alignItems:"center",gap:4,fontSize:11,fontWeight:700,color:"#24A148",whiteSpace:"nowrap"}}><Check size={13}/>Accepted</span>
+                      :readOnly?<span style={{fontSize:11,fontWeight:600,color:"#B45309",whiteSpace:"nowrap"}}>Not accepted yet</span>:<button type="button" onClick={async()=>{try{const row=await db.updateDieselDistribution(d.id,{received_confirmed:true,received_date:new Date().toISOString().split("T")[0],received_by:user?.uid});setDieselDistributions(prev=>prev.map(x=>x.id===d.id?toDD(row):x));await applyAcceptToReading(d,dieselReadings,setDieselReadings,generators);}catch(e){alert("Error: "+e.message);}}} style={{padding:"6px 14px",borderRadius:7,border:"none",background:"#24A148",color:"#fff",fontSize:11,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>Accept</button>}
+                  </div>);})}
+              {!distsCountHere&&dayDists.length>0&&<div style={{padding:"8px 12px",background:"#F4F4F4",borderTop:"1px solid #E8ECF1",fontSize:11,color:"#525252"}}>Deliveries go into the main tank and are counted on the <b>generator's</b> reading — this oven records 0 added.</div>}
+              {pendingIncoming.length>0&&<div style={{padding:"8px 12px",background:"#FFF4EC",borderTop:"1px solid #FFD7B5",fontSize:11,color:"#8A3800"}}>{pendingIncoming.reduce((s,t)=>s+(t.litres||0),0).toLocaleString()} L sent from another store but not yet accepted - tap <b>Accept</b> to include it in today's reading.</div>}
+              {distsCountHere&&pendingDists.length>0&&<div style={{padding:"8px 12px",background:"#FFF4EC",borderTop:"1px solid #FFD7B5",fontSize:11,color:"#8A3800"}}>{pendingDists.reduce((s,d)=>s+(d.litres||0),0).toLocaleString()} L delivered but not yet accepted — tap <b>Accept</b> to include it in today's reading.</div>}
+            </div>);
+  // grid power on the entry date -- read from the Power (NEPA) tab
+  const renderPower=(st)=>{const pw=powerReady?powerOnDay(powerPeriods,st,entryDate):{count:0,ms:0};const mlog=(nepaPeriodLogs||[]).find(n=>n.storeLoc===st&&n.fromDate<=entryDate&&n.toDate>=entryDate);const u=nplUnits(mlog);const goPower=<span onClick={()=>setPageTab("nepa")} style={{color:"#8B5CF6",fontWeight:700,cursor:"pointer",textDecoration:"underline"}}>Power (NEPA) tab</span>;return(<div style={{marginBottom:20}}>
+            <div style={{fontSize:13,fontWeight:700,display:"flex",alignItems:"center",gap:6,marginBottom:10}}><div style={{width:22,height:22,borderRadius:"50%",background:"#8B5CF6",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700}}>3</div> NEPA / Power</div>
+            {pw.count>0
+              ?(<div style={{padding:"10px 14px",borderRadius:10,background:"#F3E5F5",border:"1px solid #D1C4E9",fontSize:13,marginBottom:8}}>Power was on for <b>{fmtDur(pw.ms)}</b> on this day ({pw.count} period{pw.count>1?"s":""} in the on/off log).</div>)
+              :(<Field label="Hours of NEPA power on this day"><input style={inp} type="number" step="0.5" placeholder="e.g. 14" value={nepaHours} onChange={e=>setNepaHours(e.target.value)}/>{powerReady&&<div style={{fontSize:10,color:"#8D8D8D",marginTop:2}}>Or tap when power comes on and goes off in the {goPower} - the hours then fill in by themselves.</div>}</Field>)}
+            <div style={{fontSize:12,color:"#525252"}}>{u!=null?<>NEPA meter: {mlog.meterOpening.toLocaleString()} to {mlog.meterClosing.toLocaleString()} = <b>{u.toLocaleString()} units</b>{mlog.fromDate!==mlog.toDate?" (since "+fmtDayLabel(mlog.fromDate)+")":""}</>:<>NEPA meter not recorded for this day yet - record it in the {goPower}.</>}</div>
+          </div>);};
+  // stores whose generators share one tank and are logged together (sharedTankGens)
+  const tankGroups=(()=>{const seen=new Set(),out=[];storeGens.forEach(g=>{if(g.assetType==="oven"||seen.has(g.loc))return;seen.add(g.loc);const gs=sharedTankGens(g.loc,generators,dieselReadings,entryDate);if(gs.length)out.push({store:g.loc,gens:gs});});return out;})();
+  const inTankGroup=new Set(tankGroups.flatMap(x=>x.gens.map(g=>g.id)));
+  const tankGenObjs=tankGens.map(id=>generators.find(x=>x.id===id)).filter(Boolean);
+  const tankTitle=tankGenObjs.length?((tankStore||tankGenObjs[0].loc)+" tank"):"";
 
 
   // Simple reading history
@@ -2522,7 +2732,25 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
       {isBackdated&&!lockInfo.locked&&requirePhotoBackdated&&<div style={{padding:"10px 12px",borderRadius:8,background:"#FFF8E1",border:"1px solid #FFE082",color:"#F57F17",fontSize:12,fontWeight:500,marginBottom:14,display:"flex",alignItems:"center",gap:6}}><Camera size={13}/>A generator photo is required for backdated entries.</div>}
       <h3 style={{fontSize:15,fontWeight:700,margin:"16px 0 12px"}}>Select Generator</h3>
       <div style={{display:"flex",flexDirection:"column",gap:8}}>
+        {tankGroups.map(tg=>{
+          const exs=tg.gens.map(g=>existingForGenDate(g.id)).filter(Boolean);const all=exs.length===tg.gens.length;
+          const editable=exs.filter(r=>checkEditWindow(r).canEdit);
+          const blocked=lockInfo.locked||(all&&!editable.length);
+          const blockMsg=lockInfo.locked?"Date locked: "+lockInfo.reason:(blocked?checkEditWindow(exs[0]).reason:"");
+          return(
+          <button key={"tank:"+tg.store} onClick={()=>{if(blocked){alert(blockMsg);return;}openTank(tg.store,tg.gens);}} disabled={blocked} title={blockMsg||""}
+            style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"14px 16px",borderRadius:10,border:blocked?"1.5px solid #E0E0E0":exs.length?"1.5px solid #FFE082":"1.5px solid #D0E2FF",background:blocked?"#F4F4F4":exs.length?"#FFFBEA":"#F8FAFF",cursor:blocked?"not-allowed":"pointer",textAlign:"left",opacity:blocked?0.55:1}}>
+            <div style={{display:"flex",alignItems:"center",gap:12}}>
+              <div style={{width:38,height:38,borderRadius:9,background:blocked?"#E0E0E0":exs.length?"#FFE082":"#D0E2FF",display:"flex",alignItems:"center",justifyContent:"center"}}><Droplet size={18} color={blocked?"#8D8D8D":exs.length?"#F57F17":P}/></div>
+              <div><div style={{fontSize:14,fontWeight:600,color:blocked?"#8D8D8D":"#161616",display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>{tg.store} tank<span style={{fontSize:9,fontWeight:700,padding:"2px 7px",borderRadius:4,background:"#D0E2FF",color:P,letterSpacing:"0.04em"}}>{tg.gens.length} GENERATORS</span></div><div style={{fontSize:11,color:"#8D8D8D"}}>{tg.gens.map(g=>g.name).join(" + ")}</div><div style={{fontSize:11,color:"#8D8D8D"}}>Tank level once, then each generator's hour meter</div></div>
+            </div>
+            {blocked?<span style={{fontSize:11,fontWeight:600,color:"#8D8D8D",display:"flex",alignItems:"center",gap:4,textAlign:"right"}}><AlertTriangle size={13}/>{lockInfo.locked?"Locked":"Edit window expired"}</span>
+            :all?<span style={{fontSize:11,fontWeight:600,color:"#F57F17",display:"flex",alignItems:"center",gap:4}}><CheckCircle size={13}/>Edit</span>
+            :exs.length?<span style={{fontSize:11,fontWeight:600,color:"#F57F17",textAlign:"right"}}>{exs.length} of {tg.gens.length} logged - finish</span>
+            :<ChevronRight size={16} color={P}/>}
+          </button>);})}
         {storeGens.map(g=>{
+          if(inTankGroup.has(g.id))return null;   // logged with the tank above
           const existing=existingForGenDate(g.id);
           // For NEW entries (no existing record): block if the date is locked
           // For EXISTING entries: block if EITHER the date is locked OR the edit window has elapsed
@@ -2645,33 +2873,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
             <Field label="Current Level (Litres) *"><input style={inp} type="number" placeholder="e.g. 150" value={dieselLevel} onChange={e=>setDieselLevel(e.target.value)}/></Field>
             {/* Diesel Received — admin deliveries for this date. Accept a delivery
                 to confirm receipt and add it to today's reading (acceptance-gated). */}
-            <div style={{marginTop:12,border:"1px solid #E8ECF1",borderRadius:10,overflow:"hidden"}}>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 12px",background:"#F7F8FC"}}>
-                <div style={{fontSize:12,fontWeight:700}}>Diesel Received Today</div>
-                <div style={{fontSize:14,fontWeight:700,color:autoAdded>0?"#24A148":"#8D8D8D"}}>{autoAdded>0?autoAdded.toLocaleString()+" L":"0 L"}</div>
-              </div>
-              {onOtherGen>0&&<div style={{padding:"8px 12px",borderTop:"1px solid #F0F2F5",fontSize:11.5,color:"#525252"}}>{onOtherGen.toLocaleString()} L is already counted on {[...new Set(sameDayOther.filter(r=>r.dieselAdded>0).map(r=>(generators.find(x=>x.id===r.generatorId)||{}).name||"the other generator"))].join(", ")}'s reading today - both generators use the same tank, so it is not counted again.</div>}
-              {dayIncoming.map(t=>(<div key={t.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"9px 12px",borderTop:"1px solid #F0F2F5"}}>
-                  <div style={{minWidth:0}}><div style={{fontSize:13,fontWeight:700,color:"#FF832B"}}>{t.litres.toLocaleString()} L</div><div style={{fontSize:10,color:"#8D8D8D"}}>From {t.storeLoc} (moved between stores){t.notes?" - "+t.notes:""}</div></div>
-                  {t.confirmed?<span style={{display:"flex",alignItems:"center",gap:4,fontSize:11,fontWeight:700,color:"#24A148",whiteSpace:"nowrap"}}><Check size={13}/>Accepted{tanksHere.length>1?" - into "+(((generators||[]).find(x=>x.id===transferTankOf(t,generators))||{}).name||"the main tank"):""}</span>
-                    :readOnly?<span style={{fontSize:11,fontWeight:600,color:"#B45309",whiteSpace:"nowrap"}}>Not accepted yet</span>:<AcceptTransferButton t={t} tanks={tanksHere} onAccept={async(tt,tank)=>{try{await acceptStoreTransfer(tt,user,setDieselTransfers,dieselReadings,setDieselReadings,generators,tank);}catch(e){alert("Error: "+e.message);}}}/>}
-                </div>))}
-              {dayDists.length===0&&dayIncoming.length===0
-                ?<div style={{padding:"10px 12px",fontSize:11,color:"#8D8D8D",borderTop:"1px solid #E8ECF1"}}>No admin delivery recorded for this date. Diesel you receive from admin is added here automatically once you accept it.</div>
-                :dayDists.map(d=>{const p=paidFromP(d,dieselPurchases,dieselDistributions,dieselStock);return(
-                  <div key={d.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"9px 12px",borderTop:"1px solid #F0F2F5"}}>
-                    <div style={{minWidth:0}}>
-                      <div style={{fontSize:13,fontWeight:700,color:P}}>{d.litres.toLocaleString()} L</div>
-                      <div style={{fontSize:10,color:"#8D8D8D",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{p?p.supplier:"Admin delivery"}{d.notes?" — "+d.notes:""}</div>
-                    </div>
-                    {d.confirmed
-                      ?<span style={{display:"flex",alignItems:"center",gap:4,fontSize:11,fontWeight:700,color:"#24A148",whiteSpace:"nowrap"}}><Check size={13}/>Accepted</span>
-                      :readOnly?<span style={{fontSize:11,fontWeight:600,color:"#B45309",whiteSpace:"nowrap"}}>Not accepted yet</span>:<button type="button" onClick={async()=>{try{const row=await db.updateDieselDistribution(d.id,{received_confirmed:true,received_date:new Date().toISOString().split("T")[0],received_by:user?.uid});setDieselDistributions(prev=>prev.map(x=>x.id===d.id?toDD(row):x));await applyAcceptToReading(d,dieselReadings,setDieselReadings,generators);}catch(e){alert("Error: "+e.message);}}} style={{padding:"6px 14px",borderRadius:7,border:"none",background:"#24A148",color:"#fff",fontSize:11,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}>Accept</button>}
-                  </div>);})}
-              {!distsCountHere&&dayDists.length>0&&<div style={{padding:"8px 12px",background:"#F4F4F4",borderTop:"1px solid #E8ECF1",fontSize:11,color:"#525252"}}>Deliveries go into the main tank and are counted on the <b>generator's</b> reading — this oven records 0 added.</div>}
-              {pendingIncoming.length>0&&<div style={{padding:"8px 12px",background:"#FFF4EC",borderTop:"1px solid #FFD7B5",fontSize:11,color:"#8A3800"}}>{pendingIncoming.reduce((s,t)=>s+(t.litres||0),0).toLocaleString()} L sent from another store but not yet accepted - tap <b>Accept</b> to include it in today's reading.</div>}
-              {distsCountHere&&pendingDists.length>0&&<div style={{padding:"8px 12px",background:"#FFF4EC",borderTop:"1px solid #FFD7B5",fontSize:11,color:"#8A3800"}}>{pendingDists.reduce((s,d)=>s+(d.litres||0),0).toLocaleString()} L delivered but not yet accepted — tap <b>Accept</b> to include it in today's reading.</div>}
-            </div>
+            {renderReceived(autoAdded,onOtherGen>0&&<div style={{padding:"8px 12px",borderTop:"1px solid #F0F2F5",fontSize:11.5,color:"#525252"}}>{onOtherGen.toLocaleString()} L is already counted on {[...new Set(sameDayOther.filter(r=>r.dieselAdded>0).map(r=>(generators.find(x=>x.id===r.generatorId)||{}).name||"the other generator"))].join(", ")}'s reading today - both generators use the same tank, so it is not counted again.</div>)}
             {dieselLevel&&selectedGen.tank>0&&(()=>{
               const pct=Math.min(100,Math.round(parseFloat(dieselLevel)/selectedGen.tank*100));
               return(<div style={{marginTop:8}}>
@@ -2691,13 +2893,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
           </div>
 
           {/* Section 3: grid power (hidden for ovens) -- read from the Power (NEPA) tab */}
-          {selectedGen.assetType!=="oven"&&(()=>{const st=selectedGen.loc||userStore||"";const pw=powerReady?powerOnDay(powerPeriods,st,entryDate):{count:0,ms:0};const mlog=(nepaPeriodLogs||[]).find(n=>n.storeLoc===st&&n.fromDate<=entryDate&&n.toDate>=entryDate);const u=nplUnits(mlog);const goPower=<span onClick={()=>setPageTab("nepa")} style={{color:"#8B5CF6",fontWeight:700,cursor:"pointer",textDecoration:"underline"}}>Power (NEPA) tab</span>;return(<div style={{marginBottom:20}}>
-            <div style={{fontSize:13,fontWeight:700,display:"flex",alignItems:"center",gap:6,marginBottom:10}}><div style={{width:22,height:22,borderRadius:"50%",background:"#8B5CF6",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700}}>3</div> NEPA / Power</div>
-            {pw.count>0
-              ?(<div style={{padding:"10px 14px",borderRadius:10,background:"#F3E5F5",border:"1px solid #D1C4E9",fontSize:13,marginBottom:8}}>Power was on for <b>{fmtDur(pw.ms)}</b> on this day ({pw.count} period{pw.count>1?"s":""} in the on/off log).</div>)
-              :(<Field label="Hours of NEPA power on this day"><input style={inp} type="number" step="0.5" placeholder="e.g. 14" value={nepaHours} onChange={e=>setNepaHours(e.target.value)}/>{powerReady&&<div style={{fontSize:10,color:"#8D8D8D",marginTop:2}}>Or tap when power comes on and goes off in the {goPower} - the hours then fill in by themselves.</div>}</Field>)}
-            <div style={{fontSize:12,color:"#525252"}}>{u!=null?<>NEPA meter: {mlog.meterOpening.toLocaleString()} to {mlog.meterClosing.toLocaleString()} = <b>{u.toLocaleString()} units</b>{mlog.fromDate!==mlog.toDate?" (since "+fmtDayLabel(mlog.fromDate)+")":""}</>:<>NEPA meter not recorded for this day yet - record it in the {goPower}.</>}</div>
-          </div>);})()}
+          {selectedGen.assetType!=="oven"&&renderPower(selectedGen.loc||userStore||"")}
 
           {/* Notes */}
           <Field label="Notes (optional)"><input style={inp} placeholder="e.g. generator serviced today" value={notes} onChange={e=>setNotes(e.target.value)}/></Field>
@@ -2716,11 +2912,102 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
       </div>
     </div>)}
 
+    {/* Step: one tank, two or more generators (Daily Reading tab) */}
+    {pageTab==="daily"&&step==="tank"&&tankGenObjs.length>1&&(()=>{
+      const rows=tankGenObjs.map(tankRow);
+      const lockedLv=rows.find(x=>!x.write&&x.ex.dieselLevelActual!=null);
+      const lvNum=lockedLv?lockedLv.ex.dieselLevelActual:numOrNull(dieselLevel);
+      const c=tankCalc(rows,lvNum);
+      const editLocked=!rows.some(x=>x.write);
+      const disabled=saving||lockInfo.locked||editLocked;
+      const hint={fontSize:10,color:"#8D8D8D",marginTop:2};
+      const big={...inp,fontSize:18,fontWeight:700,textAlign:"center"};
+      return(<div>
+      <button onClick={()=>{resetForm();}} style={{display:"flex",alignItems:"center",gap:4,background:"none",border:"none",cursor:"pointer",color:P,fontSize:13,fontWeight:600,marginBottom:12}}><ChevronLeft size={16}/> Back</button>
+      <div style={{background:"#fff",borderRadius:14,border:"1px solid #E8ECF1",overflow:"hidden"}}>
+        <div style={{padding:"14px 20px",background:"#F8FAFF",borderBottom:"1px solid #E8ECF1",display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}}>
+          <div><div style={{fontSize:14,fontWeight:700,display:"flex",alignItems:"center",gap:6}}>{tankTitle}{tankEdit&&<span style={{fontSize:10,padding:"2px 8px",borderRadius:4,background:"#FFF3E0",color:"#E65100",fontWeight:700}}>EDITING</span>}{isBackdated&&!tankEdit&&<span style={{fontSize:10,padding:"2px 8px",borderRadius:4,background:"#FFF3E0",color:"#E65100",fontWeight:700}}>BACKDATED</span>}</div><div style={{fontSize:11,color:"#8D8D8D"}}>{tankGenObjs.map(g=>g.name).join(" + ")} - {entryDate}</div></div>
+          <div style={{textAlign:"right"}}><div style={{fontSize:11,color:"#8D8D8D"}}>Last tank reading{c.prev?` (${c.prev.date})`:""}</div><div style={{fontSize:14,fontWeight:700}}>{!c.prev?"No prior":c.prevLevel!=null?c.prevLevel.toLocaleString()+" L":"No level typed"}</div></div>
+        </div>
+        {lockInfo.locked&&<div style={{padding:"10px 16px",background:"#FFF1F1",borderBottom:"1px solid #FFD7DA",color:"#DA1E28",fontSize:12,fontWeight:500,display:"flex",alignItems:"center",gap:6}}><AlertTriangle size={14}/>Date locked: {lockInfo.reason}. Only Fleet Manager or Super Admin can change.</div>}
+        {isBackdated&&requirePhotoBackdated&&!tankEdit&&<div style={{padding:"10px 16px",background:"#FFF8E1",borderBottom:"1px solid #FFE082",color:"#F57F17",fontSize:12,fontWeight:500,display:"flex",alignItems:"center",gap:6}}><Camera size={13}/>Backdated: take a photo of the hour meter of each generator that ran (or of the tank).</div>}
+
+        <div style={{padding:20}}>
+          <div style={{padding:"10px 12px",borderRadius:8,background:"#EDF5FF",color:"#0043CE",fontSize:12,lineHeight:1.5,marginBottom:16}}>These generators use <b>one tank</b>. Type the tank level <b>once</b>, then each generator's hour meter. If a generator was off all day, tick <b>Didn't run today</b>.</div>
+
+          {/* Section 1: an hour meter per generator */}
+          <div style={{marginBottom:20}}>
+            <div style={{fontSize:13,fontWeight:700,display:"flex",alignItems:"center",gap:6,marginBottom:10}}><div style={{width:22,height:22,borderRadius:"50%",background:P,color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700}}>1</div> Hour Meters</div>
+            {rows.map((x,i)=>{const g=x.g,t=x.t;return(<div key={g.id} style={{border:"1px solid #D0E2FF",borderRadius:10,padding:12,marginBottom:10,background:"#F8FAFF"}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:8,flexWrap:"wrap"}}>
+                <div style={{fontSize:13,fontWeight:700,display:"flex",alignItems:"center",gap:6}}><Zap size={14} color={P}/>{g.name}</div>
+                {!x.write?<span style={{fontSize:11,fontWeight:600,color:"#8D8D8D"}}>Saved{x.ex.createdAt?" at "+fmtClock(x.ex.createdAt):""} - can't be changed now</span>
+                :<label style={{display:"flex",alignItems:"center",gap:6,fontSize:12,fontWeight:600,color:t.off?"#24A148":"#525252",cursor:"pointer"}}><input type="checkbox" checked={!!t.off} onChange={e=>setTR(g.id,{off:e.target.checked})}/>Didn't run today</label>}
+              </div>
+              {!x.write
+                ?<div style={{fontSize:12,color:"#525252"}}>Hour meter {x.ex.genHoursOpening!=null?x.ex.genHoursOpening.toLocaleString():"-"} to {x.ex.genHoursClosing!=null?x.ex.genHoursClosing.toLocaleString():"-"}{x.ex.hoursRun>0?` (ran ${x.ex.hoursRun.toFixed(1)} h)`:""}</div>
+                :<>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+                  <Field label="Opening Hours">{x.meter
+                    ?<><input style={{...big,background:"#F4F4F4",color:"#525252"}} type="number" value={x.open} disabled readOnly/><div style={hint}>From {x.own.date} closing - not editable</div></>
+                    :<><input style={{...big,background:t.open?"#E8F5E9":"#fff"}} type="number" step="0.1" placeholder="0" value={t.open||""} onChange={e=>setTR(g.id,{open:e.target.value})}/><div style={hint}>No hour meter reading on record yet - type the starting hours, or leave both empty if it has no working meter</div></>}</Field>
+                  <Field label={x.meter?"Closing Hours *":"Closing Hours"}>{t.off
+                    ?<input style={{...big,background:"#F4F4F4",color:"#525252"}} type="number" value={x.open!=null?x.open:""} disabled readOnly/>
+                    :<input style={big} type="number" step="0.1" placeholder="0" value={t.close||""} onChange={e=>setTR(g.id,{close:e.target.value})}/>}</Field>
+                </div>
+                {t.off?<div style={{marginTop:8,padding:8,background:"#F4F4F4",borderRadius:6,fontSize:12,color:"#525252"}}>Off all day{x.open!=null?` - the meter stays at ${x.open.toLocaleString()}`:""}.</div>
+                :x.hrs!=null&&x.hrs>0?<div style={{marginTop:8,padding:8,background:"#E8F5E9",borderRadius:6,display:"flex",justifyContent:"space-between",gap:8,fontSize:12}}><span style={{color:"#525252"}}>Ran today:</span><span style={{fontWeight:700,color:"#24A148"}}>{x.hrs.toFixed(1)} hours - should burn about {Math.round(x.hrs*tankRateOf(g.id)).toLocaleString()} L</span></div>
+                :null}
+                <div style={{marginTop:8,display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                  {t.preview&&<img src={t.preview} alt="" style={{width:52,height:52,objectFit:"cover",borderRadius:6,border:"1px solid #E0E0E0"}}/>}
+                  <button type="button" onClick={()=>document.getElementById("tank-gen-photo-"+i).click()} style={{display:"flex",alignItems:"center",gap:5,padding:"6px 12px",borderRadius:7,border:"1.5px solid #D0E2FF",background:"#fff",color:P,fontSize:11,fontWeight:600,cursor:"pointer"}}><Camera size={13}/>{t.preview?"Retake meter photo":"Photo of hour meter"}</button>
+                  {t.photo&&<button type="button" onClick={()=>setTR(g.id,{photo:null,preview:x.ex?.genPhotoUrl||""})} style={{background:"none",border:"none",color:"#8D8D8D",fontSize:11,cursor:"pointer",textDecoration:"underline"}}>Remove</button>}
+                  <input id={"tank-gen-photo-"+i} type="file" accept="image/*" capture="environment" style={{display:"none"}} onChange={e=>handleTankGenPhoto(g.id,e)}/>
+                </div>
+                </>}
+            </div>);})}
+          </div>
+
+          {/* Section 2: the tank, once */}
+          <div style={{marginBottom:20}}>
+            <div style={{fontSize:13,fontWeight:700,display:"flex",alignItems:"center",gap:6,marginBottom:10}}><div style={{width:22,height:22,borderRadius:"50%",background:"#FF832B",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700}}>2</div> Diesel Level (the one tank)</div>
+            <div style={{marginBottom:12}}>
+              {!tankPreview?(<div onClick={()=>document.getElementById("tank-level-photo").click()} style={{border:"2px dashed #FFD7B5",borderRadius:12,padding:"22px 16px",textAlign:"center",cursor:"pointer",background:"#FFF4EC"}}>
+                <Camera size={26} color="#FF832B" style={{marginBottom:4}}/><div style={{fontSize:12,fontWeight:600,color:"#FF832B"}}>Photo of diesel tank / gauge</div><div style={{fontSize:10,color:"#8D8D8D",marginTop:2}}>Optional but recommended</div></div>)
+              :(<div style={{position:"relative"}}><img src={tankPreview} alt="" style={{width:"100%",borderRadius:12,maxHeight:180,objectFit:"cover"}}/><button onClick={()=>{setTankPreview("");setTankPhoto(null);}} style={{position:"absolute",top:6,right:6,background:"rgba(0,0,0,0.6)",border:"none",borderRadius:"50%",width:24,height:24,display:"flex",alignItems:"center",justifyContent:"center",cursor:"pointer"}}><X size={12} color="#fff"/></button></div>)}
+              <input id="tank-level-photo" type="file" accept="image/*" capture="environment" style={{display:"none"}} onChange={handleTankPhoto}/>
+            </div>
+            {lockedLv
+              ?<div style={{padding:"10px 12px",borderRadius:8,background:"#F4F4F4",fontSize:13}}>Tank level: <b>{lockedLv.ex.dieselLevelActual.toLocaleString()} L</b><div style={hint}>Saved earlier on {lockedLv.g.name}'s reading - it can't be changed now.</div></div>
+              :<Field label="Tank Level Now (Litres) *"><input style={inp} type="number" placeholder="e.g. 1500" value={dieselLevel} onChange={e=>setDieselLevel(e.target.value)}/><div style={hint}>Type it once - it is saved for every generator.</div></Field>}
+            {renderReceived(c.added,c.added>0&&<div style={{padding:"8px 12px",borderTop:"1px solid #F0F2F5",fontSize:11.5,color:"#525252"}}>Counted once for the tank - not again on each generator.</div>)}
+            {c.used!=null&&(<div style={{marginTop:10,padding:10,borderRadius:8,background:c.flag?"#FFF3E0":"#F7F8FC",border:c.flag?"1px solid #FFE0B2":"1px solid #E8ECF1",fontSize:12,lineHeight:1.6}}>
+              <div>Tank: {c.prevLevel.toLocaleString()} L ({c.prev.date}){c.added>0?` + ${c.added.toLocaleString()} L received`:""}{c.out>0?` - ${Math.round(c.out).toLocaleString()} L moved out`:""} - {lvNum.toLocaleString()} L now = <b>{Math.round(c.used).toLocaleString()} L used</b></div>
+              {c.theo>0?<div style={{color:c.flag?"#E65100":"#525252"}}>The generators' hours explain about <b>{Math.round(c.theo).toLocaleString()} L</b>{c.flag?` - ${Math.abs(Math.round(c.gap)).toLocaleString()} L ${c.gap<0?"more":"less"} than that. The reading will be flagged for review.`:"."}</div>
+              :<div style={{color:"#525252"}}>No running hours typed yet.</div>}
+            </div>)}
+          </div>
+
+          {/* Section 3: grid power */}
+          {renderPower(c.store)}
+
+          <Field label="Notes (optional)"><input style={inp} placeholder="e.g. Generator 2 serviced today" value={notes} onChange={e=>setNotes(e.target.value)}/></Field>
+
+          {msg&&<div style={{marginTop:10,padding:10,borderRadius:8,background:msg.startsWith("Error")?"#DA1E2818":"#D0E2FF",color:msg.startsWith("Error")?"#DA1E28":P,fontSize:12,fontWeight:500}}>{msg}</div>}
+
+          {readOnly?<div style={{marginTop:16,padding:"12px",borderRadius:10,background:"#F4F4F4",color:"#525252",fontSize:13,textAlign:"center"}}>View only - your role ({user?.role}) cannot record readings.</div>
+          :<button onClick={handleSaveTank} disabled={disabled} style={{width:"100%",marginTop:16,padding:"14px",borderRadius:10,border:"none",background:disabled?"#C6C6C6":P,color:"#fff",fontSize:14,fontWeight:700,cursor:disabled?"not-allowed":"pointer"}}>
+            {saving?"Saving...":lockInfo.locked?"Date Locked":editLocked?"Edit Window Expired":tankEdit?"Update Reading":"Submit Reading"}
+          </button>}
+        </div>
+      </div>
+    </div>);})()}
+
     {/* Step: Done (Daily Reading tab) */}
     {pageTab==="daily"&&step==="done"&&(<div style={{background:"#fff",borderRadius:14,border:"1px solid #E8ECF1",padding:30,textAlign:"center"}}>
       <div style={{width:56,height:56,borderRadius:"50%",background:"#E8F5E9",display:"flex",alignItems:"center",justifyContent:"center",margin:"0 auto 14px"}}><CheckCircle size={28} color="#24A148"/></div>
-      <h3 style={{fontSize:17,fontWeight:700,margin:"0 0 6px"}}>{editingId?"Reading Updated!":"Reading Submitted!"}</h3>
-      <div style={{fontSize:13,color:"#8D8D8D",marginBottom:6}}>{selectedGen?.name} - {entryDate}</div>
+      <h3 style={{fontSize:17,fontWeight:700,margin:"0 0 6px"}}>{editingId||tankEdit?"Reading Updated!":"Reading Submitted!"}</h3>
+      <div style={{fontSize:13,color:"#8D8D8D",marginBottom:6}}>{tankGenObjs.length?tankTitle+" ("+tankGenObjs.map(g=>g.name).join(" + ")+")":selectedGen?.name} - {entryDate}</div>
       {msg&&msg.includes("WARNING")&&<div style={{padding:10,borderRadius:8,background:"#FFF3E0",border:"1px solid #FFE0B2",color:"#E65100",fontSize:12,fontWeight:500,margin:"12px 0",textAlign:"left"}}><div style={{display:"flex",alignItems:"center",gap:6,marginBottom:4}}><AlertTriangle size={14}/><span style={{fontWeight:700}}>Discrepancy Detected</span></div>{msg}</div>}
       <div style={{display:"flex",gap:10,justifyContent:"center",marginTop:18}}>
         <button onClick={resetForm} style={{padding:"10px 24px",borderRadius:9,border:"1.5px solid #E0E0E0",background:"#fff",color:"#525252",fontSize:13,fontWeight:600,cursor:"pointer"}}>Back</button>
