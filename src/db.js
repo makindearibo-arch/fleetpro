@@ -325,6 +325,15 @@ export const db = {
   async addPowerPeriod(p) { return insertRow('power_periods', p); },
   async updatePowerPeriod(id, p) { return updateRow('power_periods', id, p); },
   async deletePowerPeriod(id) { return deleteRow('power_periods', id); },
+  // Hour meter changed (20261216_meter_changes.sql); the probe throws until the table exists.
+  async getMeterChanges() {
+    const { error } = await supabase.from('meter_changes').select('id').limit(1);
+    if (error) throw error;
+    return fetchAll('meter_changes', 'date', true);
+  },
+  async addMeterChange(c) { return insertRow('meter_changes', c); },
+  async updateMeterChange(id, c) { return updateRow('meter_changes', id, c); },
+  async deleteMeterChange(id) { return deleteRow('meter_changes', id); },
   // NEPA (PHCN) supply hours per store per day (20261117_nepa_supply.sql). The
   // probe throws while the table does not exist, so the app can tell "not
   // switched on yet" from "nothing entered" (fetchAll swallows errors).

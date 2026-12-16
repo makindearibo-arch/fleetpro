@@ -39,6 +39,7 @@ const toGAS=(r)=>({id:r.id,storeLoc:r.store_location,purchaseDate:r.purchase_dat
   purchaseId:r.purchase_id||null,received:r.received_confirmed!==false,receivedDate:r.received_date||null,receivedBy:r.received_by||null});   // received: false only for gas sent but not yet accepted
 const toGSC=(r)=>({id:r.id,date:r.date,kgEach:Number(r.kg_each)||0,cylinders:Number(r.cylinders)||0,notes:r.notes||"",createdAt:r.created_at});
 const toGP=(r)=>({id:r.id,date:r.date,supplier:r.supplier||"",cylinders:Number(r.cylinders)||0,kgEach:Number(r.kg_each)||0,cost:r.cost!=null?Number(r.cost):null,notes:r.notes||"",createdAt:r.created_at});
+const toMC=(r)=>({id:r.id,generatorId:r.generator_id,date:r.date,oldReading:r.old_reading!=null?Number(r.old_reading):null,newReading:Number(r.new_reading)||0,reason:r.reason||"",recordedBy:r.recorded_by,createdAt:r.created_at});
 const toNS=(r)=>({id:r.id,storeLoc:r.store_location,date:r.date,hours:Number(r.hours),notes:r.notes||"",recordedBy:r.recorded_by,createdAt:r.created_at});
 const toPW=(r)=>({id:r.id,storeLoc:r.store_location,onAt:r.on_at,offAt:r.off_at||null,notes:r.notes||"",recordedBy:r.recorded_by,createdAt:r.created_at});
 const fromNPL=(d)=>({store_location:d.storeLoc,from_date:d.fromDate,to_date:d.toDate,total_hours:d.totalHours||null,meter_opening:d.meterOpening,meter_closing:d.meterClosing,photo_url:d.photoUrl||"",notes:d.notes||"",submitted_by:d.submittedBy||null});
@@ -274,6 +275,20 @@ const ovenUnits=r=>(Number(r.batchesProduced)||0)+(Number(r.pansFired)||0);
 // before. A month is flagged only when the diesel is over 20% above the MOST
 // those hours could burn (and by 25 L or more) -- the same 20% / 25 L rule as a day.
 const KH_STEP_H=10;
+// METER CHANGED (20261216_meter_changes.sql): the panel was repaired / replaced /
+// reset and now shows another figure (Okitipupa CR: 2,357.5 against a last logged
+// 1,935.81). From its day on, the generator's first reading opens at the new
+// figure instead of its last closing, so the jump is never counted as hours run.
+// meterChangeFor -> the change a reading on `date` opens on: recorded on or before
+// that day and after the generator's previous reading (null = opens as usual).
+const meterChangeFor=(changes,genId,date,prevDate)=>(changes||[]).filter(c=>c.generatorId===genId&&c.date<=date&&(!prevDate||prevDate<c.date)).sort((a,b)=>b.date.localeCompare(a.date))[0]||null;
+// marks the reading that opened on each change (meterChange), for the tables and khMonths
+const markMeterChanges=(readings,changes)=>{if(!(changes||[]).length)return readings;const by=new Map();
+  [...changes].sort((a,b)=>a.date.localeCompare(b.date)).forEach(c=>{let f=null;
+    (readings||[]).forEach(r=>{if(r.generatorId===c.generatorId&&r.date>=c.date&&(!f||r.date<f.date))f=r;});
+    if(f&&(f.genHoursOpening??0)===c.newReading)by.set(f.id,c);});
+  return by.size?readings.map(r=>by.has(r.id)?{...r,meterChange:by.get(r.id)}:r):readings;};
+const MeterChangedTag=({r})=>r.meterChange?<span title={`Meter changed from ${fmtDayLabel(r.meterChange.date)}: ${r.meterChange.oldReading!=null?r.meterChange.oldReading.toLocaleString():"?"} to ${r.meterChange.newReading.toLocaleString()} (${r.meterChange.reason}). The jump is not counted as hours run.`} style={{marginLeft:5,fontSize:9.5,fontWeight:700,padding:"2px 6px",borderRadius:4,background:"#FFF3E0",color:"#B45309",whiteSpace:"nowrap"}}>METER CHANGED</span>:null;
 const meterScaleOf=g=>(g&&g.meterUnit==="kh")?1000:1;
 const isKhGen=g=>meterScaleOf(g)>1;
 // -> one row per month, newest first: {month, used, m0, m1, hours, rate, usual,
@@ -286,14 +301,15 @@ const khMonths=(readings,gen,today)=>{
   let v=rs[0].genHoursOpening!=null?rs[0].genHoursOpening:null,vd=rs[0].date;
   const out=[];let cur=null;
   rs.forEach(r=>{const m=r.date.slice(0,7);
-    if(!cur||cur.month!==m){cur={month:m,used:0,m0:v,m1:v};out.push(cur);}
+    if(!cur||cur.month!==m){cur={month:m,used:0,m0:v,m1:v,jump:0};out.push(cur);}
+    if(r.meterChange){if(v!=null)cur.jump+=r.meterChange.newReading-v;v=r.meterChange.newReading;vd=r.date;if(cur.m0==null)cur.m0=v;}
     const c=r.genHoursClosing;
     if(c!=null){const days=Math.max(1,Math.round((new Date(r.date)-new Date(vd))/864e5));
       if(v==null){v=c;vd=r.date;if(cur.m0==null)cur.m0=c;}
       else if(c>=v&&(c-v)*sc<=48*days){v=c;vd=r.date;}}
     cur.m1=v;if(r.usedL!=null)cur.used+=r.usedL;});
   const prevMonths=(m,k)=>{const d=new Date(m+"-01T00:00:00Z");const a=[];for(let i=1;i<=k;i++){const x=new Date(d);x.setUTCMonth(x.getUTCMonth()-i);a.push(x.toISOString().slice(0,7));}return a;};
-  out.forEach(o=>{o.hours=(o.m0!=null&&o.m1!=null)?Math.round((o.m1-o.m0)*sc):null;o.partial=o.month>=thisMonth;
+  out.forEach(o=>{o.hours=(o.m0!=null&&o.m1!=null)?Math.round((o.m1-o.m0-(o.jump||0))*sc):null;o.partial=o.month>=thisMonth;
     o.rate=(o.hours!=null&&o.hours>=KH_STEP_H)?o.used/o.hours:null;});
   out.forEach(o=>{const win=prevMonths(o.month,3);const ps=out.filter(x=>win.includes(x.month)&&x.hours!=null);
     const H=ps.reduce((a,x)=>a+x.hours,0),U=ps.reduce((a,x)=>a+x.used,0);
@@ -895,8 +911,8 @@ function ZohoImprestPanel({appSettings,saveSetting}){
 // Change history (Settings, Super Admin only). Reads public.audit_log, which the
 // database fills from triggers on every stock-related insert/edit/delete -- the
 // app cannot skip or alter it. Shows who, when, and before -> after.
-const AUDIT_TABLES={diesel_purchases:"Purchases",diesel_distributions:"Deliveries",diesel_readings:"Readings",diesel_transfers:"Transfers",generator_baselines:"Baselines",profiles:"Users & roles",app_settings:"Settings",diesel_locks:"Date locks",power_periods:"Power on/off",gas_cylinders:"Cooking gas",gas_purchases:"Gas purchases",auth_users:"Passwords",gas_stock_counts:"Gas stock counts",diesel_stock_checks:"Main tank / diesel tanker checks",tanker_loads:"Diesel tanker loading",diesel_losses:"Accepted losses",imprest_vouchers:"Imprest",imprest_config:"Imprest approval order",imprest_cash:"Imprest cash",imprest_requests:"Imprest cash requests"};
-const AUDIT_FIELDS={on_at:"power on",off_at:"power off",litres:"litres",litres_received:"received",price_per_litre:"price/L",supplier:"supplier",date:"date",store_location:"store",received_confirmed:"accepted",received_date:"accepted on",diesel_level_actual:"tank level",diesel_added:"added",consumption_litres:"used",discrepancy_litres:"discrepancy",discrepancy_flag:"flagged",gen_hours_opening:"meter open",gen_hours_closing:"meter close",avg_litres_per_hour:"baseline L/hr",role:"role",name:"name",email:"email",value:"value",notes:"notes",purchase_id:"from purchase",batches_produced:"batches",dest_label:"to",from_date:"from",to_date:"to"};
+const AUDIT_TABLES={diesel_purchases:"Purchases",diesel_distributions:"Deliveries",diesel_readings:"Readings",diesel_transfers:"Transfers",generator_baselines:"Baselines",profiles:"Users & roles",app_settings:"Settings",diesel_locks:"Date locks",power_periods:"Power on/off",gas_cylinders:"Cooking gas",gas_purchases:"Gas purchases",auth_users:"Passwords",gas_stock_counts:"Gas stock counts",diesel_stock_checks:"Main tank / diesel tanker checks",tanker_loads:"Diesel tanker loading",diesel_losses:"Accepted losses",imprest_vouchers:"Imprest",imprest_config:"Imprest approval order",imprest_cash:"Imprest cash",imprest_requests:"Imprest cash requests",meter_changes:"Hour meter changes"};
+const AUDIT_FIELDS={on_at:"power on",off_at:"power off",old_reading:"old meter",new_reading:"new meter",reason:"reason",litres:"litres",litres_received:"received",price_per_litre:"price/L",supplier:"supplier",date:"date",store_location:"store",received_confirmed:"accepted",received_date:"accepted on",diesel_level_actual:"tank level",diesel_added:"added",consumption_litres:"used",discrepancy_litres:"discrepancy",discrepancy_flag:"flagged",gen_hours_opening:"meter open",gen_hours_closing:"meter close",avg_litres_per_hour:"baseline L/hr",role:"role",name:"name",email:"email",value:"value",notes:"notes",purchase_id:"from purchase",batches_produced:"batches",dest_label:"to",from_date:"from",to_date:"to"};
 const AUDIT_HIDE=new Set(["history","purchase_id","updated_at","created_at","last_calculated","hours_run","consumption_rate","diesel_level_theoretical","ai_readings","ai_confidence","received_by","avatar"]);
 const auditVal=v=>v===null||v===undefined||v===""?"-":typeof v==="boolean"?(v?"yes":"no"):typeof v==="number"?v.toLocaleString():typeof v==="object"?JSON.stringify(v).slice(0,60):String(v).length>60?String(v).slice(0,57)+"...":String(v);
 const auditWhat=(t,d)=>{if(!d)return"";const L=d.litres!=null?" - "+Number(d.litres).toLocaleString()+" L":"";
@@ -904,6 +920,7 @@ const auditWhat=(t,d)=>{if(!d)return"";const L=d.litres!=null?" - "+Number(d.lit
   if(t==="diesel_distributions"||t==="diesel_transfers")return(d.store_location||"?")+" "+(d.date||"")+L;
   if(t==="diesel_readings")return(d.store_location||"?")+" "+(d.date||"");
   if(t==="generator_baselines")return"generator "+(d.generator_id||"?");
+  if(t==="meter_changes")return"Hour meter from "+(d.date||"")+": "+(d.old_reading!=null?Number(d.old_reading).toLocaleString():"?")+" to "+(d.new_reading!=null?Number(d.new_reading).toLocaleString():"?")+(d.reason?" - "+d.reason:"");
   if(t==="profiles")return(d.name||"?")+(d.email?" ("+d.email+")":"");
   if(t==="app_settings")return d.key||"";
   if(t==="diesel_stock_checks")return(d.tank==="tanker"?"Diesel tanker":"Main tank")+" "+(d.date||"")+L;
@@ -1321,7 +1338,67 @@ function KhMonthlyCard({gen,readings,max=6}){
   </div>);
 }
 
-function GenPage({generators,setGenerators,locations,fuelLogs,canEdit,odoLog,setOdoLog,dieselReadings}){
+// Generators -> one generator: its hour meter was repaired / replaced / reset.
+// Managers record the new figure and why; the reading that opens on it can't be
+// undone by deleting the record, so a used one can only have its figure corrected.
+function MeterChangesCard({gen,changes,setChanges,readings,setGenerators,canEdit}){
+  const [form,setForm]=useState(null);   // {id?, date, reading, reason}
+  const [saving,setSaving]=useState(false);const [msg,setMsg]=useState("");
+  const u=isKhGen(gen)?" Kh":" h";const sc=meterScaleOf(gen);
+  const mine=(changes||[]).filter(c=>c.generatorId===gen.id).sort((a,b)=>b.date.localeCompare(a.date));
+  const rs=(readings||[]).filter(r=>r.generatorId===gen.id).sort((a,b)=>b.date.localeCompare(a.date));
+  const last=rs[0]||null;const lastMeter=rs.find(r=>r.genHoursClosing!=null)||null;
+  const addDay=(d,n)=>{const x=new Date(d+"T00:00:00Z");x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10);};
+  const today=ngDate(Date.now());const minDate=last?addDay(last.date,1):"";const maxDate=minDate>today?minDate:today;
+  const usedBy=c=>rs.some(r=>r.date>=c.date);
+  const open=c=>{setMsg("");setForm(c?{id:c.id,date:c.date,reading:String(c.newReading),reason:c.reason,old:c.oldReading}:{date:maxDate,reading:"",reason:"",old:lastMeter?lastMeter.genHoursClosing:null});};
+  const val=form&&form.reading!==""&&!isNaN(parseFloat(form.reading))?parseFloat(form.reading):null;
+  const jump=(val!=null&&form.old!=null)?Math.round((val-form.old)*100)/100:null;
+  const save=async()=>{
+    if(val==null||val<0){setMsg("Type what the hour meter shows now.");return;}
+    if(!form.date||(!form.id&&((minDate&&form.date<minDate)||form.date>maxDate))){setMsg(last&&form.date<minDate?`${gen.name} already has a reading for ${last.date}. The change must start after it (${minDate} or later).`:"Pick the day the new figure starts from (not a future day).");return;}
+    if(form.reason.trim().length<3){setMsg("Say why the meter changed (e.g. panel replaced by the service engineer).");return;}
+    if(!form.id&&mine.some(c=>c.date===form.date)){setMsg("A meter change is already recorded for that day - use Change on it below.");return;}
+    // a small step forward is just the generator running: recording it as a change would hide those hours
+    if(!form.id&&jump!=null&&jump>=0&&lastMeter){const days=Math.max(1,Math.round((new Date(form.date)-new Date(lastMeter.date))/864e5));
+      if(jump*sc<=24*days&&!confirm(`${val.toLocaleString()} is only ${(Math.round(jump*sc*100)/100).toLocaleString()} hours more than the last logged ${form.old.toLocaleString()} (${lastMeter.date}). That could just be normal running.\n\nIf you record it as a meter change, those hours will NOT be counted as running.\n\nIs the meter really changed?`))return;}
+    setSaving(true);setMsg("");
+    try{
+      if(form.id){const row=await db.updateMeterChange(form.id,{new_reading:val,reason:form.reason.trim()});setChanges(prev=>prev.map(c=>c.id===form.id?toMC(row):c));}
+      else{const row=await db.addMeterChange({generator_id:gen.id,date:form.date,old_reading:form.old,new_reading:val,reason:form.reason.trim()});if(!row)throw new Error("it was not saved");setChanges(prev=>[...prev,toMC(row)]);}
+      // the figure shown for the generator, unless a later reading already set it
+      if(!rs.some(r=>r.date>=form.date)&&gen.hrs!==val){try{await db.updateGenerator(gen.id,{hrs:val});setGenerators(prev=>prev.map(g=>g.id===gen.id?{...g,hrs:val}:g));}catch(e){console.error("Run hours after a meter change:",e);}}
+      setForm(null);
+    }catch(e){setMsg("Error: "+e.message);}
+    setSaving(false);};
+  const remove=async c=>{if(!confirm(`Delete the meter change of ${c.date} (${c.oldReading!=null?c.oldReading.toLocaleString():"?"} to ${c.newReading.toLocaleString()})?\n\nThe next reading will open at the last logged closing again.`))return;
+    try{await db.deleteMeterChange(c.id);setChanges(prev=>prev.filter(x=>x.id!==c.id));}catch(e){alert("Error: "+e.message);}};
+  if(!canEdit&&!mine.length)return null;
+  const small={padding:"4px 10px",borderRadius:6,border:"1px solid #E0E0E0",background:"#fff",fontSize:11,fontWeight:600,cursor:"pointer"};
+  return(<div style={{marginTop:14,background:"#fff",borderRadius:14,border:"1px solid #E8ECF1",padding:18}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+      <div><h4 style={{fontSize:13,fontWeight:700,margin:0}}>Hour meter changes</h4><div style={{fontSize:11.5,color:"#8D8D8D",marginTop:2}}>Use this when the panel was repaired, replaced or reset and shows another figure. The jump is not counted as hours run.</div></div>
+      {canEdit&&<button onClick={()=>open(null)} style={{display:"flex",alignItems:"center",gap:5,padding:"9px 16px",borderRadius:9,background:"#fff",color:"#B45309",border:"1.5px solid #FFB784",fontSize:12,fontWeight:600,cursor:"pointer"}}><Gauge size={14}/>Meter changed</button>}
+    </div>
+    {mine.length>0&&<div style={{overflow:"auto",marginTop:10}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:520}}><thead><tr style={{background:"#F4F4F4"}}>{["From","Last logged","New figure","Why",canEdit?"Actions":null].filter(Boolean).map(h=>(<th key={h} style={th}>{h}</th>))}</tr></thead>
+      <tbody>{mine.map(c=>(<tr key={c.id}><td style={{...tc,whiteSpace:"nowrap"}}>{fmtDayLabel(c.date)} {c.date.slice(0,4)}</td><td style={tc}>{c.oldReading!=null?c.oldReading.toLocaleString()+u:"-"}</td><td style={{...tc,fontWeight:700}}>{c.newReading.toLocaleString()+u}</td><td style={tc}>{c.reason}</td>
+        {canEdit&&<td style={{...tc,whiteSpace:"nowrap"}}><button onClick={()=>open(c)} style={{...small,color:"#525252",marginRight:6}}>Change</button>{!usedBy(c)&&<button onClick={()=>remove(c)} style={{...small,color:"#DA1E28"}}>Delete</button>}</td>}</tr>))}</tbody></table></div>}
+    {form&&<Modal title={form.id?"Correct the meter change":"Hour meter changed"} onClose={()=>setForm(null)}>
+      <div style={{padding:"10px 12px",background:"#F4F4F4",borderRadius:8,fontSize:12.5,marginBottom:14}}>{gen.name}: last logged closing <b>{form.old!=null?form.old.toLocaleString()+u:"none"}</b>{!form.id&&lastMeter?` on ${fmtDayLabel(lastMeter.date)}`:""}</div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+        <Field label="New figure starts from *"><input style={inp} type="date" value={form.date} min={minDate||undefined} max={maxDate} disabled={!!form.id} onChange={e=>setForm({...form,date:e.target.value})}/></Field>
+        <Field label="What the meter shows *"><input style={inp} type="number" step="any" min="0" placeholder="e.g. 2357.5" value={form.reading} onChange={e=>setForm({...form,reading:e.target.value})}/></Field>
+      </div>
+      <div style={{fontSize:11,color:"#8D8D8D",marginTop:-6,marginBottom:10}}>Type the figure as it stood at the start of that day, copied from the panel{isKhGen(gen)?" (this panel counts in thousands of hours)":""}.</div>
+      <Field label="Why did it change? *"><input style={inp} placeholder="e.g. Panel faulty, repaired by the service engineer" value={form.reason} onChange={e=>setForm({...form,reason:e.target.value})}/></Field>
+      {jump!=null&&<div style={{padding:"10px 12px",borderRadius:8,background:"#FFF8E1",color:"#7A4F00",fontSize:12.5,lineHeight:1.5}}>The next reading from {form.date?fmtDayLabel(form.date):"that day"} will open at <b>{val.toLocaleString()+u}</b>. The {jump<0?"drop":"jump"} of {Math.abs(jump).toLocaleString()+u} will <b>not</b> count as hours run or diesel used.</div>}
+      {form.id&&rs.some(r=>r.date>=form.date)&&<div style={{marginTop:8,padding:"10px 12px",borderRadius:8,background:"#EDF5FF",color:"#0043CE",fontSize:12.5,lineHeight:1.5}}>A reading was already saved on this figure. To update it too, open that day in the Diesel Log and press Update.</div>}
+      {msg&&<div style={{marginTop:10,padding:10,borderRadius:8,background:"#FFF1F1",color:"#DA1E28",fontSize:12.5}}>{msg}</div>}
+      <div style={{display:"flex",gap:10,justifyContent:"flex-end",marginTop:14}}><button onClick={()=>setForm(null)} style={{padding:"9px 20px",borderRadius:8,border:"1.5px solid #E0E0E0",background:"#fff",color:"#525252",fontSize:13,fontWeight:600,cursor:"pointer"}}>Cancel</button><button onClick={save} disabled={saving} style={{padding:"9px 20px",borderRadius:8,border:"none",background:saving?"#C6C6C6":P,color:"#fff",fontSize:13,fontWeight:600,cursor:saving?"not-allowed":"pointer"}}>{saving?"Saving...":"Save"}</button></div>
+    </Modal>}
+  </div>);
+}
+function GenPage({generators,setGenerators,locations,fuelLogs,canEdit,odoLog,setOdoLog,dieselReadings,meterChanges,setMeterChanges,meterChangesReady,isSuper}){
   const [sel,setSel]=useState(null);const [filt,setFilt]=useState("All");const [showAdd,setShowAdd]=useState(false);const [showSnap,setShowSnap]=useState(false);const [editG,setEditG]=useState(null);const [showHrs,setShowHrs]=useState(false);const [hrsVal,setHrsVal]=useState("");const [hrsDate,setHrsDate]=useState("2026-02-27");
   const defForm={name:"",brand:"",cap:"",status:"Active",hrs:"0",loc:locations[0]||"",nextSvc:"",costHr:"",tank:"",assigned:""};
   const [form,setForm]=useState(defForm);
@@ -1350,10 +1427,10 @@ function GenPage({generators,setGenerators,locations,fuelLogs,canEdit,odoLog,set
       <div style={{overflow:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:isOvenAsset?480:560}}><thead><tr style={{background:"#F4F4F4"}}>{(isOvenAsset?["Date","Batches","Pans","Consumed (L)","Level (L)","L per batch/pan"]:["Date","Open Hrs","Close Hrs","Hours Run","Consumed (L)","Level (L)","Flag"]).map(h=>(<th key={h} style={th}>{h}</th>))}</tr></thead>
       <tbody>{aReadings.slice(0,14).map(r=>(isOvenAsset
         ?<tr key={r.id} style={{borderBottom:"1px solid #F4F4F4"}}><td style={tc}>{r.date}</td><td style={{...tc,fontWeight:600,color:"#8B5CF6"}}>{r.batchesProduced!=null?r.batchesProduced.toLocaleString():"-"}</td><td style={{...tc,color:"#8B5CF6"}}>{r.pansFired!=null?r.pansFired.toLocaleString():"-"}</td><td style={tc}>{r.usedL!=null?r.usedL.toLocaleString():"-"}</td><td style={tc}>{r.dieselLevelActual!=null?r.dieselLevelActual.toLocaleString():"-"}</td><td style={{...tc,fontWeight:600}}>{(ovenUnits(r)>0&&r.usedL>0)?(r.usedL/ovenUnits(r)).toFixed(2):"-"}</td></tr>
-        :<tr key={r.id} style={{borderBottom:"1px solid #F4F4F4",background:r.discrepancyFlag?"#FFF6F6":""}}><td style={tc}>{r.date}</td><td style={tc}>{r.genHoursOpening!=null?r.genHoursOpening.toLocaleString()+(r.meterKh?" Kh":""):"-"}</td><td style={tc}>{r.genHoursClosing!=null?r.genHoursClosing.toLocaleString()+(r.meterKh?" Kh":""):"-"}</td><td style={{...tc,fontWeight:600}}>{r.hoursRun?(r.meterKh?<span title="This meter moves in 10-hour steps">~{Math.round(r.hoursRun)}</span>:r.hoursRun.toFixed(1)):"-"}</td><td style={tc}>{r.usedL!=null?r.usedL.toLocaleString():"-"}</td><td style={tc}>{r.dieselLevelActual!=null?r.dieselLevelActual.toLocaleString():"-"}</td><td style={tc}>{r.discrepancyFlag?<AlertTriangle size={13} color="#DA1E28"/>:"-"}</td></tr>
+        :<tr key={r.id} style={{borderBottom:"1px solid #F4F4F4",background:r.discrepancyFlag?"#FFF6F6":""}}><td style={tc}>{r.date}</td><td style={tc}>{r.genHoursOpening!=null?r.genHoursOpening.toLocaleString()+(r.meterKh?" Kh":""):"-"}<MeterChangedTag r={r}/></td><td style={tc}>{r.genHoursClosing!=null?r.genHoursClosing.toLocaleString()+(r.meterKh?" Kh":""):"-"}</td><td style={{...tc,fontWeight:600}}>{r.hoursRun?(r.meterKh?<span title="This meter moves in 10-hour steps">~{Math.round(r.hoursRun)}</span>:r.hoursRun.toFixed(1)):"-"}</td><td style={tc}>{r.usedL!=null?r.usedL.toLocaleString():"-"}</td><td style={tc}>{r.dieselLevelActual!=null?r.dieselLevelActual.toLocaleString():"-"}</td><td style={tc}>{r.discrepancyFlag?<AlertTriangle size={13} color="#DA1E28"/>:"-"}</td></tr>
       ))}</tbody></table></div>
       {aReadings.length>14&&<div style={{fontSize:11,color:"#8D8D8D",marginTop:6}}>Showing latest 14 — full history in Diesel Management → readings (filter: {g.name})</div>}
-    </div>}{isKhGen(g)&&<div style={{marginTop:14}}><KhMonthlyCard gen={g} readings={dieselReadings}/></div>}{canEdit&&!isOvenAsset&&<div style={{marginTop:14}}><button onClick={()=>setShowHrs(true)} style={{display:"flex",alignItems:"center",gap:5,padding:"9px 16px",borderRadius:9,background:P,color:"#fff",border:"none",fontSize:12,fontWeight:600,cursor:"pointer"}}><Clock size={14}/>Update Run Hours</button></div>}{showHrs&&(<Modal title="Update Run Hours" onClose={()=>setShowHrs(false)}><div style={{padding:"10px 0 6px",background:"#F4F4F4",borderRadius:8,textAlign:"center",marginBottom:14}}><div style={{fontSize:11,color:"#8D8D8D"}}>Current Hours</div><div style={{fontSize:20,fontWeight:700}}>{(g.hrs||0).toLocaleString()} hrs</div></div><div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}><Field label="New Hours *"><input style={inp} type="number" placeholder="e.g. 4900" value={hrsVal} onChange={e=>setHrsVal(e.target.value)}/></Field><Field label="Date"><input style={inp} type="date" value={hrsDate} onChange={e=>setHrsDate(e.target.value)}/></Field></div><div style={{display:"flex",gap:10,justifyContent:"flex-end",marginTop:8}}><button onClick={()=>setShowHrs(false)} style={{padding:"9px 20px",borderRadius:8,border:"1.5px solid #E0E0E0",background:"#fff",color:"#525252",fontSize:13,fontWeight:600,cursor:"pointer"}}>Cancel</button><button onClick={()=>addHrsReading(g.id)} disabled={!hrsVal} style={{padding:"9px 20px",borderRadius:8,border:"none",background:hrsVal?P:"#C6C6C6",color:"#fff",fontSize:13,fontWeight:600,cursor:hrsVal?"pointer":"not-allowed"}}><Save size={14}/> Save</button></div></Modal>)}{(()=>{const gFuel=fuelLogs?fuelLogs.filter(f=>f.asset===g.id&&f.isGen):[];return gFuel.length>0?(<div style={{marginTop:14,background:"#fff",borderRadius:14,border:"1px solid #E8ECF1",padding:18}}><h4 style={{fontSize:13,fontWeight:700,marginBottom:10}}>Fuel History ({gFuel.length})</h4><table style={{width:"100%",borderCollapse:"collapse"}}><thead><tr style={{background:"#F4F4F4"}}>{["Date","Litres","Cost","Reading","Station"].map(h=>(<th key={h} style={th}>{h}</th>))}</tr></thead><tbody>{gFuel.slice(0,10).map(f=>(<tr key={f.id}><td style={tc}>{f.date}</td><td style={tc}>{f.litres} L</td><td style={{...tc,fontWeight:600}}>{fmt(f.cost)}</td><td style={tc}>{f.reading?.toLocaleString()||"-"} hrs</td><td style={tc}>{f.station||"-"}</td></tr>))}</tbody></table>{gFuel.length>10&&<div style={{fontSize:11,color:"#8D8D8D",marginTop:4}}>{gFuel.length-10} more entries...</div>}</div>):null;})()}
+    </div>}{!isOvenAsset&&meterChangesReady&&<MeterChangesCard key={g.id} gen={g} changes={meterChanges} setChanges={setMeterChanges} readings={dieselReadings} setGenerators={setGenerators} canEdit={canEdit}/>}{!isOvenAsset&&!meterChangesReady&&isSuper&&<div style={{marginTop:14,padding:"10px 14px",borderRadius:10,background:"#FFF8E1",color:"#7A4F00",fontSize:12}}>Recording a changed hour meter needs a one-time database update: run <b>supabase/migrations/20261216_meter_changes.sql</b> in the Supabase SQL editor, then refresh.</div>}{isKhGen(g)&&<div style={{marginTop:14}}><KhMonthlyCard gen={g} readings={dieselReadings}/></div>}{canEdit&&!isOvenAsset&&<div style={{marginTop:14}}><button onClick={()=>setShowHrs(true)} style={{display:"flex",alignItems:"center",gap:5,padding:"9px 16px",borderRadius:9,background:P,color:"#fff",border:"none",fontSize:12,fontWeight:600,cursor:"pointer"}}><Clock size={14}/>Update Run Hours</button></div>}{showHrs&&(<Modal title="Update Run Hours" onClose={()=>setShowHrs(false)}><div style={{padding:"10px 0 6px",background:"#F4F4F4",borderRadius:8,textAlign:"center",marginBottom:14}}><div style={{fontSize:11,color:"#8D8D8D"}}>Current Hours</div><div style={{fontSize:20,fontWeight:700}}>{(g.hrs||0).toLocaleString()} hrs</div></div><div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}><Field label="New Hours *"><input style={inp} type="number" placeholder="e.g. 4900" value={hrsVal} onChange={e=>setHrsVal(e.target.value)}/></Field><Field label="Date"><input style={inp} type="date" value={hrsDate} onChange={e=>setHrsDate(e.target.value)}/></Field></div><div style={{display:"flex",gap:10,justifyContent:"flex-end",marginTop:8}}><button onClick={()=>setShowHrs(false)} style={{padding:"9px 20px",borderRadius:8,border:"1.5px solid #E0E0E0",background:"#fff",color:"#525252",fontSize:13,fontWeight:600,cursor:"pointer"}}>Cancel</button><button onClick={()=>addHrsReading(g.id)} disabled={!hrsVal} style={{padding:"9px 20px",borderRadius:8,border:"none",background:hrsVal?P:"#C6C6C6",color:"#fff",fontSize:13,fontWeight:600,cursor:hrsVal?"pointer":"not-allowed"}}><Save size={14}/> Save</button></div></Modal>)}{(()=>{const gFuel=fuelLogs?fuelLogs.filter(f=>f.asset===g.id&&f.isGen):[];return gFuel.length>0?(<div style={{marginTop:14,background:"#fff",borderRadius:14,border:"1px solid #E8ECF1",padding:18}}><h4 style={{fontSize:13,fontWeight:700,marginBottom:10}}>Fuel History ({gFuel.length})</h4><table style={{width:"100%",borderCollapse:"collapse"}}><thead><tr style={{background:"#F4F4F4"}}>{["Date","Litres","Cost","Reading","Station"].map(h=>(<th key={h} style={th}>{h}</th>))}</tr></thead><tbody>{gFuel.slice(0,10).map(f=>(<tr key={f.id}><td style={tc}>{f.date}</td><td style={tc}>{f.litres} L</td><td style={{...tc,fontWeight:600}}>{fmt(f.cost)}</td><td style={tc}>{f.reading?.toLocaleString()||"-"} hrs</td><td style={tc}>{f.station||"-"}</td></tr>))}</tbody></table>{gFuel.length>10&&<div style={{fontSize:11,color:"#8D8D8D",marginTop:4}}>{gFuel.length-10} more entries...</div>}</div>):null;})()}
 {hrsHist.length>0&&<div style={{marginTop:14,background:"#fff",borderRadius:14,border:"1px solid #E8ECF1",padding:18}}><h4 style={{fontSize:13,fontWeight:700,marginBottom:10}}>Run Hours History</h4><table style={{width:"100%",borderCollapse:"collapse"}}><thead><tr style={{background:"#F4F4F4"}}>{["Date","Reading","Source"].map(h=>(<th key={h} style={th}>{h}</th>))}</tr></thead><tbody>{hrsHist.map(o=>(<tr key={o.id}><td style={tc}>{o.date}</td><td style={{...tc,fontWeight:600}}>{o.reading.toLocaleString()} hrs</td><td style={tc}><span style={{fontSize:11,padding:"2px 8px",borderRadius:4,background:o.type==="fuel"?"#D0E2FF":"#F4F4F4",color:o.type==="fuel"?P:"#525252",fontWeight:600}}>{o.type==="fuel"?"Fuel Log":"Manual"}</span></td></tr>))}</tbody></table></div>}</div>);}
   return(<div style={{display:"flex",flexDirection:"column",gap:14}}>
     <div style={{display:"grid",gridTemplateColumns:window.innerWidth<768?"1fr 1fr":"repeat(3,1fr)",gap:14}}><Kpi icon={Zap} label="Active" value={`${assigned.filter(g=>g.status==="Active").length}/${assigned.length}`}/><Kpi icon={Gauge} label="Total Run Hours" value={Math.round(assigned.reduce((s,g)=>s+(g.hrs||0)*meterScaleOf(g),0)).toLocaleString()}/><Kpi icon={Clock} label="In Maintenance" value={assigned.filter(g=>g.status==="In Maintenance").length} accent="#FF832B"/></div>
@@ -1909,7 +1986,7 @@ function SettingsPage({locations,setLocations,vehicleGroups,saveVehicleGroups,ve
 // ============================================
 // DIESEL LOG PAGE - Daily Staff Input
 // ============================================
-function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReadings,dieselDistributions,setDieselDistributions,dieselPurchases,dieselStock,user,locations,odoLog,setOdoLog,genBaselines,setGenBaselines,nepaPeriodLogs,setNepaPeriodLogs,dieselLocks,appSettings,vehicles,dieselTransfers,setDieselTransfers,powerPeriods,setPowerPeriods,powerReady,storeTransfersReady,pansReady}){
+function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReadings,dieselDistributions,setDieselDistributions,dieselPurchases,dieselStock,user,locations,odoLog,setOdoLog,genBaselines,setGenBaselines,nepaPeriodLogs,setNepaPeriodLogs,dieselLocks,appSettings,vehicles,dieselTransfers,setDieselTransfers,powerPeriods,setPowerPeriods,powerReady,storeTransfersReady,pansReady,meterChanges,meterChangesReady}){
   const [pageTab,setPageTab]=useState("daily"); // daily | nepa
   const [step,setStep]=useState("select"); // select | input | review | done
   const [selGen,setSelGen]=useState("");
@@ -2002,6 +2079,15 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
     const prev=dieselReadings.filter(r=>r.generatorId===genId&&r.date<entryDate).sort((a,b)=>b.date.localeCompare(a.date));
     return prev[0]||null;
   };
+  // What a reading on the entry date opens at: the generator's last closing, or
+  // the new figure when its hour meter was changed since (meterChangeFor).
+  const openingOf=(genId)=>{const prev=getPrevReading(genId);const change=meterChangeFor(meterChanges,genId,entryDate,prev?.date);
+    return{value:change?change.newReading:(prev?.genHoursClosing??null),change,prev};};
+  // days the meter has had to run since that opening (the change's own day counts as one)
+  const openGap=(o)=>{const d=(a,b)=>Math.round((new Date(b+"T00:00:00Z")-new Date(a+"T00:00:00Z"))/864e5);
+    return o.change?d(o.change.date,entryDate)+1:o.prev?.date?Math.max(1,d(o.prev.date,entryDate)):1;};
+  const openFrom=(o)=>o.change?`Meter changed ${fmtDayLabel(o.change.date)}: starts at ${o.change.newReading.toLocaleString()} (last logged ${o.change.oldReading!=null?o.change.oldReading.toLocaleString():"-"}) - not editable`:null;
+  const meterAdvice=(name)=>meterChangesReady?(isAdmin?` If the meter was repaired, replaced or reset, record it first: Generators -> ${name} -> Meter changed.`:" If the meter was repaired, replaced or reset, send a photo of it to the Fleet Manager, who can record it as Meter changed."):" If the meter was replaced, ask an admin.";
   // The store's generators share one tank (tankKeyFn): the level a reading is
   // measured from is the tank's latest earlier reading, whichever generator it
   // was logged on. The hour meter still comes from the generator's own
@@ -2044,8 +2130,8 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
         const hrs=parsed.primary_hours||0;
         setHoursClosing(String(hrs));
         // Auto-fill opening from previous reading
-        const prev=getPrevReading(selGen);
-        if(prev&&prev.genHoursClosing){setHoursOpening(String(prev.genHoursClosing));}
+        const opn=openingOf(selGen).value;
+        if(opn!=null){setHoursOpening(String(opn));}
         // Fuel gauge
         if(parsed.fuel_gauge_percent!=null){
           const g=generators.find(x=>x.id===selGen);
@@ -2174,7 +2260,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
         // moving since its own last reading means it MAY have run on those days.
         const own=getPrevReading(selGen);
         const ownGap=own?Math.round((new Date(entryDate)-new Date(own.date))/86400000):0;
-        const ranH=own?.genHoursClosing!=null?(parseFloat(hoursClosing)-own.genHoursClosing)*meterScaleOf(generators.find(x=>x.id===selGen)):NaN;
+        const ranH=(own?.genHoursClosing!=null&&!openingOf(selGen).change)?(parseFloat(hoursClosing)-own.genHoursClosing)*meterScaleOf(generators.find(x=>x.id===selGen)):NaN;
         if(own&&ownGap>1&&gPrev&&gPrev.date>own.date&&ranH>0){
           const gName=(generators.find(x=>x.id===selGen)||{}).name||"This generator";
           const oName=(generators.find(x=>x.id===gPrev.generatorId)||{}).name||"the other generator";
@@ -2202,13 +2288,13 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
       }
       // Opening ALWAYS comes from the previous day's closing (live), never a
       // stale stored value; manual entry only for the first-ever reading.
-      const prevForOpen=getPrevReading(selGen);
-      const hOpen=(prevForOpen?.genHoursClosing!=null)?prevForOpen.genHoursClosing:(parseFloat(hoursOpening)||null);
+      const opn=openingOf(selGen);
+      const hOpen=opn.value!=null?opn.value:(parseFloat(hoursOpening)||null);
       const hClose=parseFloat(hoursClosing)||null;
       // A meter can't run backwards: closing below opening is a typo (Akure 4
       // typed 500 after a 520 opening → -300 L "consumption" in the data).
       if(hOpen!=null&&hClose!=null&&hClose<hOpen){
-        setMsg(`Error: Closing hours (${hClose.toLocaleString()}) cannot be below opening hours (${hOpen.toLocaleString()}) — the meter can't run backwards. Check the reading.`);
+        setMsg(`Error: Closing hours (${hClose.toLocaleString()}) cannot be below opening hours (${hOpen.toLocaleString()}) — the meter can't run backwards. Check the reading.${meterAdvice(g?.name||"the generator")}`);
         setSaving(false);return;
       }
       // ...nor jump further than it could possibly run. 48 h per day of gap, not
@@ -2218,11 +2304,11 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
       // booked 3,420,564 L for one day. Of 2,708 app readings since June, this
       // rule blocks only that one.
       if(hOpen!=null&&hClose!=null){
-        const gapDays=prevForOpen?.date?Math.max(1,Math.round((new Date(entryDate+"T00:00:00Z")-new Date(prevForOpen.date+"T00:00:00Z"))/864e5)):1;
+        const gapDays=openGap(opn);
         const maxRun=48*gapDays;
         if((hClose-hOpen)*sc>maxRun){
           const fix=suggestDecimal(hOpen,hClose,maxRun/sc);
-          setMsg(`Error: Closing hours (${hClose.toLocaleString()}) are ${Math.round((hClose-hOpen)*sc).toLocaleString()} hours after opening (${hOpen.toLocaleString()}). A generator cannot run that long in ${gapDays} day${gapDays>1?"s":""}.${fix!=null?` Did you mean ${fix}? It looks like a missing decimal point.`:" Check the reading."} If the meter was replaced, ask an admin.`);
+          setMsg(`Error: Closing hours (${hClose.toLocaleString()}) are ${Math.round((hClose-hOpen)*sc).toLocaleString()} hours after opening (${hOpen.toLocaleString()}). A generator cannot run that long in ${gapDays} day${gapDays>1?"s":""}.${fix!=null?` Did you mean ${fix}? It looks like a missing decimal point.`:" Check the reading."}${meterAdvice(g?.name||"the generator")}`);
           setSaving(false);return;
         }
       }
@@ -2430,12 +2516,12 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
   const numOrNull=v=>(v!==""&&v!=null&&!isNaN(parseFloat(v)))?parseFloat(v):null;
   // one generator's part of the tank entry: what was saved that day, its meter,
   // and whether it is written (saved earlier and past the edit window = kept as is)
-  const tankRow=(g)=>{const ex=existingForGenDate(g.id)||null;const t=tankRows[g.id]||{};const own=getPrevReading(g.id);
-    const meter=own?.genHoursClosing!=null;   // its meter is on record: closing (or "didn't run") required
-    const open=meter?own.genHoursClosing:numOrNull(t.open);
+  const tankRow=(g)=>{const ex=existingForGenDate(g.id)||null;const t=tankRows[g.id]||{};const opn=openingOf(g.id);const own=opn.prev;
+    const meter=opn.value!=null;   // its meter is on record: closing (or "didn't run") required
+    const open=meter?opn.value:numOrNull(t.open);
     const close=t.off?open:numOrNull(t.close);
     const hrs=(open!=null&&close!=null)?close-open:null;
-    return{g,ex,t,own,meter,open,close,hrs,write:!ex||checkEditWindow(ex).canEdit};};
+    return{g,ex,t,own,opn,meter,open,close,hrs,write:!ex||checkEditWindow(ex).canEdit};};
   // The tank's day: the level before the day + accepted deliveries / transfers in
   // - transfers out - the level now = what the generators used, against what
   // their hours explain (hours x each one's usual rate). The same check as one
@@ -2453,7 +2539,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
     return{store,key,prev,prevLevel,added,out,theo,gap,flag,used:(level!=null&&prevLevel!=null)?prevLevel+added-out-level:null};};
   const openTank=(store,gens)=>{
     const init={};const exs=[];
-    gens.forEach(g=>{const ex=existingForGenDate(g.id);if(ex)exs.push(ex);const own=getPrevReading(g.id);const meter=own?.genHoursClosing!=null;
+    gens.forEach(g=>{const ex=existingForGenDate(g.id);if(ex)exs.push(ex);const meter=openingOf(g.id).value!=null;
       const off=!!(ex&&ex.genHoursClosing!=null&&ex.genHoursOpening!=null&&ex.genHoursClosing===ex.genHoursOpening);
       init[g.id]={open:(!meter&&ex?.genHoursOpening!=null)?String(ex.genHoursOpening):"",close:(ex?.genHoursClosing!=null&&!off)?String(ex.genHoursClosing):"",off,photo:null,preview:ex?.genPhotoUrl||""};});
     const lv=exs.find(r=>r.dieselLevelActual!=null);const nh=exs.find(r=>r.nepaHours);
@@ -2473,11 +2559,11 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
       const nm=x.g.name;
       if(x.meter&&x.close==null){setMsg(`Type ${nm}'s closing hours, or tick "Didn't run today".`);return;}
       if(!x.meter&&x.close!=null&&x.open==null){setMsg(`${nm} has no hour meter reading on record yet - type its opening hours too (or leave both empty if it has no working hour meter).`);return;}
-      if(x.open!=null&&x.close!=null&&x.close<x.open){setMsg(`Error: ${nm}'s closing hours (${x.close.toLocaleString()}) cannot be below its opening hours (${x.open.toLocaleString()}) - the meter can't run backwards. Check the reading.`);return;}
+      if(x.open!=null&&x.close!=null&&x.close<x.open){setMsg(`Error: ${nm}'s closing hours (${x.close.toLocaleString()}) cannot be below its opening hours (${x.open.toLocaleString()}) - the meter can't run backwards. Check the reading.${meterAdvice(nm)}`);return;}
       if(x.open!=null&&x.close!=null){
-        const gd=x.own?.date?Math.max(1,Math.round((new Date(entryDate+"T00:00:00Z")-new Date(x.own.date+"T00:00:00Z"))/864e5)):1;const mx=48*gd;
+        const gd=openGap(x.opn);const mx=48*gd;
         if(x.close-x.open>mx){const fix=suggestDecimal(x.open,x.close,mx);
-          setMsg(`Error: ${nm}'s closing hours (${x.close.toLocaleString()}) are ${Math.round(x.close-x.open).toLocaleString()} hours after opening (${x.open.toLocaleString()}). A generator cannot run that long in ${gd} day${gd>1?"s":""}.${fix!=null?` Did you mean ${fix}? It looks like a missing decimal point.`:" Check the reading."} If the meter was replaced, ask an admin.`);return;}
+          setMsg(`Error: ${nm}'s closing hours (${x.close.toLocaleString()}) are ${Math.round(x.close-x.open).toLocaleString()} hours after opening (${x.open.toLocaleString()}). A generator cannot run that long in ${gd} day${gd>1?"s":""}.${fix!=null?` Did you mean ${fix}? It looks like a missing decimal point.`:" Check the reading."}${meterAdvice(nm)}`);return;}
       }
     }
     const newRows=writes.filter(x=>!x.ex);
@@ -2503,7 +2589,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
         }
       }
       // a generator not logged for a day while the tank was: its hours since then all land today
-      for(const x of newRows){const own=x.own;if(!own||!gPrev||own.genHoursClosing==null||x.close==null)continue;
+      for(const x of newRows){const own=x.own;if(!own||!gPrev||own.genHoursClosing==null||x.close==null||x.opn.change)continue;
         const ownGap=Math.round((new Date(entryDate)-new Date(own.date))/86400000);const ranH=x.close-own.genHoursClosing;
         if(ownGap>1&&gPrev.date>own.date&&ranH>0){
           const sk=ownGap-1,days=sk>1?`the ${sk} skipped days`:"the skipped day";const h=(Math.round(ranH*100)/100).toLocaleString();
@@ -2620,7 +2706,8 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
   const selectedGen=generators.find(g=>g.id===selGen);
   const prevReading=selGen?getPrevReading(selGen):null;
   // Effective opening hours: previous day's closing if it exists (locked, live), else manual.
-  const effOpen=prevReading?.genHoursClosing!=null?prevReading.genHoursClosing:(parseFloat(hoursOpening)||null);
+  const selOpen=selGen?openingOf(selGen):{value:null};
+  const effOpen=selOpen.value!=null?selOpen.value:(parseFloat(hoursOpening)||null);
   // Diesel added = admin distributions to this store on the entry date that the
   // store has ACCEPTED. Acceptance is the trigger — a delivery only counts toward
   // the day's reading once accepted (received_confirmed).
@@ -2767,7 +2854,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
             if(blocked){alert(blockMsg);return;}
             if(existing){loadForEdit(existing);return;}
             setEditingId(null);setSelGen(g.id);setStep("input");
-            const prev=getPrevReading(g.id);if(prev&&prev.genHoursClosing)setHoursOpening(String(prev.genHoursClosing));
+            const opn=openingOf(g.id).value;if(opn!=null)setHoursOpening(String(opn));
           }} disabled={blocked}
             title={blockMsg||""}
             style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"14px 16px",borderRadius:10,border:blocked?"1.5px solid #E0E0E0":existing?"1.5px solid #FFE082":"1.5px solid #D0E2FF",background:blocked?"#F4F4F4":existing?"#FFFBEA":"#F8FAFF",cursor:blocked?"not-allowed":"pointer",textAlign:"left",opacity:blocked?0.55:1}}>
@@ -2827,8 +2914,8 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
 
             <div style={{background:"#F8FAFF",borderRadius:10,padding:14,border:"1px solid #D0E2FF"}}>
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
-                <Field label="Opening Hours">{prevReading?.genHoursClosing!=null
-                  ?(<><input style={{...inp,fontSize:18,fontWeight:700,textAlign:"center",background:"#F4F4F4",color:"#525252"}} type="number" value={prevReading.genHoursClosing} disabled readOnly/><div style={{fontSize:10,color:"#8D8D8D",marginTop:2}}>From {prevReading.date} closing ({prevReading.genHoursClosing.toLocaleString()}) — not editable</div></>)
+                <Field label="Opening Hours">{selOpen.value!=null
+                  ?(<><input style={{...inp,fontSize:18,fontWeight:700,textAlign:"center",background:"#F4F4F4",color:"#525252"}} type="number" value={selOpen.value} disabled readOnly/><div style={{fontSize:10,color:selOpen.change?"#B45309":"#8D8D8D",marginTop:2}}>{openFrom(selOpen)||<>From {prevReading.date} closing ({prevReading.genHoursClosing.toLocaleString()}) — not editable</>}</div></>)
                   :(<><input style={{...inp,fontSize:18,fontWeight:700,textAlign:"center",background:hoursOpening?"#E8F5E9":"#fff"}} type="number" step={isKhGen(selectedGen)?"0.01":"0.1"} placeholder="0" value={hoursOpening} onChange={e=>setHoursOpening(e.target.value)}/><div style={{fontSize:10,color:"#8D8D8D",marginTop:2}}>First reading — enter starting hours</div></>)}</Field>
                 <Field label="Closing Hours *"><input style={{...inp,fontSize:18,fontWeight:700,textAlign:"center"}} type="number" step={isKhGen(selectedGen)?"0.01":"0.1"} placeholder="0" value={hoursClosing} onChange={e=>setHoursClosing(e.target.value)}/></Field>
               </div>
@@ -2949,7 +3036,7 @@ function DieselLogPage({generators,setGenerators,dieselReadings,setDieselReading
                 :<>
                 <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
                   <Field label="Opening Hours">{x.meter
-                    ?<><input style={{...big,background:"#F4F4F4",color:"#525252"}} type="number" value={x.open} disabled readOnly/><div style={hint}>From {x.own.date} closing - not editable</div></>
+                    ?<><input style={{...big,background:"#F4F4F4",color:"#525252"}} type="number" value={x.open} disabled readOnly/><div style={x.opn.change?{...hint,color:"#B45309"}:hint}>{openFrom(x.opn)||<>From {x.own.date} closing - not editable</>}</div></>
                     :<><input style={{...big,background:t.open?"#E8F5E9":"#fff"}} type="number" step="0.1" placeholder="0" value={t.open||""} onChange={e=>setTR(g.id,{open:e.target.value})}/><div style={hint}>No hour meter reading on record yet - type the starting hours, or leave both empty if it has no working meter</div></>}</Field>
                   <Field label={x.meter?"Closing Hours *":"Closing Hours"}>{t.off
                     ?<input style={{...big,background:"#F4F4F4",color:"#525252"}} type="number" value={x.open!=null?x.open:""} disabled readOnly/>
@@ -5721,7 +5808,7 @@ function DieselMgmtPage({dieselPurchases:_dp,setDieselPurchases,dieselDistributi
             <td style={{...tc,whiteSpace:"nowrap"}}><span style={{display:"inline-flex",alignItems:"center",gap:5}}>{r.discrepancyFlag&&<button onClick={()=>setDscRow({...r,openLevel:openMap[r.id]})} title="Why is this flagged? Click to explain" style={{display:"inline-flex",alignItems:"center",padding:2,border:"none",background:"none",cursor:"pointer"}}><AlertTriangle size={13} color="#DA1E28"/></button>}{r.date}{(()=>{const ph=readingPhotos(r);return ph.length?<button onClick={()=>setPhotoRow(r)} title={"View photo"+(ph.length>1?"s":"")+": "+ph.map(p=>p.label.toLowerCase()).join(" + ")} style={{display:"inline-flex",alignItems:"center",gap:2,padding:2,border:"none",background:"none",cursor:"pointer",color:P,fontSize:10,fontWeight:700}}><Camera size={12} color={P}/>{ph.length>1?ph.length:null}</button>:null;})()}</span></td>
             <td style={tc}>{r.storeLoc}</td>
             <td style={{...tc,fontWeight:600}}>{genName(r.generatorId)}</td>
-            <td style={tc}>{r.genHoursOpening!=null?r.genHoursOpening.toLocaleString()+(r.meterKh?" Kh":""):"-"}</td>
+            <td style={tc}>{r.genHoursOpening!=null?r.genHoursOpening.toLocaleString()+(r.meterKh?" Kh":""):"-"}<MeterChangedTag r={r}/></td>
             <td style={tc}>{r.genHoursClosing!=null?r.genHoursClosing.toLocaleString()+(r.meterKh?" Kh":""):"-"}</td>
             <td style={{...tc,fontWeight:600}}>{!hoursOk(r)?<span title="Impossible hour-meter value, left out of totals. The meter reading was probably typed wrong." style={{color:"#DA1E28"}}>{r.hoursRun.toLocaleString(undefined,{maximumFractionDigits:1})} ?</span>:r.hoursRun?(r.meterKh?<span title="This meter moves in 10-hour steps; it is checked month by month">~{Math.round(r.hoursRun)}</span>:r.hoursRun.toFixed(1)):"-"}</td>
             <td style={tc}>{openMap[r.id]!=null?openMap[r.id].toLocaleString():"-"}</td>
@@ -5859,7 +5946,8 @@ function FleetProAppInner(){
   const [genBaselines,setGenBaselines]=useState([]);
   const [nepaPeriodLogs,setNepaPeriodLogs]=useState([]);
   const [dieselTransfers,setDieselTransfers]=useState([]);
-  const dieselReadings=useMemo(()=>withTankUsed(dieselReadingsRaw,dieselTransfers,generators,genBaselines),[dieselReadingsRaw,dieselTransfers,generators,genBaselines]);
+  const [meterChanges,setMeterChanges]=useState([]);const [meterChangesReady,setMeterChangesReady]=useState(false);
+  const dieselReadings=useMemo(()=>markMeterChanges(withTankUsed(dieselReadingsRaw,dieselTransfers,generators,genBaselines),meterChanges),[dieselReadingsRaw,dieselTransfers,generators,genBaselines,meterChanges]);
   const [dieselLocks,setDieselLocks]=useState([]);
   const [appSettings,setAppSettings]=useState({diesel_auto_lock_days:1,diesel_require_photo_backdated:true});
   const canEdit=user?.role==="Super Admin"||user?.role==="Fleet Manager";
@@ -5898,6 +5986,11 @@ function FleetProAppInner(){
     catch(e){console.warn("Gas purchases not available:",e?.message);if(live)setGasSupplyReady(false);}
     try{const rows=await db.getGasStockCounts();if(live){setGasCounts(rows.map(toGSC));setGasCountsReady(true);}}
     catch(e){console.warn("Gas stock counts not available:",e?.message);if(live)setGasCountsReady(false);}
+  })();return()=>{live=false;};},[user?.uid]);
+  // Hour meter changes (20261216_meter_changes.sql); not ready until it is run.
+  useEffect(()=>{if(!user?.uid)return;let live=true;(async()=>{
+    try{const rows=await db.getMeterChanges();if(live){setMeterChanges(rows.map(toMC));setMeterChangesReady(true);}}
+    catch(e){console.warn("Meter changes not available:",e?.message);if(live)setMeterChangesReady(false);}
   })();return()=>{live=false;};},[user?.uid]);
   // NEPA (PHCN) supply hours (20261117_nepa_supply.sql); not ready until it is run.
   const [nepaSupply,setNepaSupply]=useState([]);const [nepaSupplyReady,setNepaSupplyReady]=useState(false);
@@ -6055,12 +6148,12 @@ function FleetProAppInner(){
     <main style={{marginLeft:sw,padding:mob?"14px 10px":"20px 24px",transition:"margin-left 0.2s",minHeight:"calc(100vh - 56px)"}}>
       <Routes>
         <Route path="/" element={isStoreStaff?<Navigate to="/staff-dashboard" replace/>:<DashPage vehicles={vehicles} generators={generators} workOrders={workOrders} go={setPage} fuelLogs={fuelLogs} dieselReadings={dieselReadings} dieselPurchases={dieselPurchases} dieselDistributions={dieselDistributions} dieselTransfers={dieselTransfers} papers={papers} svcReminders={svcReminders} depotAlert={depotAlert} gasCylinders={gasCylinders} imprestAlerts={imprestAlerts}/>}/>
-        <Route path="/diesel" element={<DieselLogPage generators={generators} setGenerators={setGenerators} dieselReadings={dieselReadings} setDieselReadings={setDieselReadings} dieselDistributions={dieselDistributions} setDieselDistributions={setDieselDistributions} dieselPurchases={dieselPurchases} dieselStock={dieselStock} user={user} locations={locations} odoLog={odoLog} setOdoLog={setOdoLog} genBaselines={genBaselines} setGenBaselines={setGenBaselines} nepaPeriodLogs={nepaPeriodLogs} setNepaPeriodLogs={setNepaPeriodLogs} dieselLocks={dieselLocks} appSettings={appSettings} vehicles={vehicles} dieselTransfers={dieselTransfers} setDieselTransfers={setDieselTransfers} powerPeriods={powerPeriods} setPowerPeriods={setPowerPeriods} powerReady={powerReady} storeTransfersReady={storeTransfersReady} pansReady={pansReady}/>}/>
+        <Route path="/diesel" element={<DieselLogPage generators={generators} setGenerators={setGenerators} dieselReadings={dieselReadings} setDieselReadings={setDieselReadings} dieselDistributions={dieselDistributions} setDieselDistributions={setDieselDistributions} dieselPurchases={dieselPurchases} dieselStock={dieselStock} user={user} locations={locations} odoLog={odoLog} setOdoLog={setOdoLog} genBaselines={genBaselines} setGenBaselines={setGenBaselines} nepaPeriodLogs={nepaPeriodLogs} setNepaPeriodLogs={setNepaPeriodLogs} dieselLocks={dieselLocks} appSettings={appSettings} vehicles={vehicles} dieselTransfers={dieselTransfers} setDieselTransfers={setDieselTransfers} powerPeriods={powerPeriods} setPowerPeriods={setPowerPeriods} powerReady={powerReady} storeTransfersReady={storeTransfersReady} pansReady={pansReady} meterChanges={meterChanges} meterChangesReady={meterChangesReady}/>}/>
         <Route path="/staff-dashboard" element={<StaffDashboardPage generators={generators} dieselReadings={dieselReadings} setDieselReadings={setDieselReadings} dieselDistributions={dieselDistributions} setDieselDistributions={setDieselDistributions} dieselPurchases={dieselPurchases} dieselStock={dieselStock} user={user} dieselTransfers={dieselTransfers} setDieselTransfers={setDieselTransfers} storeTransfersReady={storeTransfersReady} gasCylinders={gasCylinders} setGasCylinders={setGasCylinders} gasSupplyReady={gasSupplyReady}/>}/>
         <Route path="/diesel-mgmt" element={<DieselMgmtPage dieselPurchases={dieselPurchases} setDieselPurchases={setDieselPurchases} dieselDistributions={dieselDistributions} setDieselDistributions={setDieselDistributions} locations={locations} vendors={vendors} user={user} dieselReadings={dieselReadings} setDieselReadings={setDieselReadings} generators={generators} genBaselines={genBaselines} setGenBaselines={setGenBaselines} dieselTransfers={dieselTransfers} setDieselTransfers={setDieselTransfers} vehicles={vehicles} powerPeriods={powerPeriods} nepaPeriodLogs={nepaPeriodLogs} stockChecks={stockChecks} setStockChecks={setStockChecks} tankerLoads={tankerLoads} setTankerLoads={setTankerLoads} depotReady={depotReady} routesReady={routesReady} losses={dieselLosses} setLosses={setDieselLosses} lossesReady={lossesReady} nepaSupply={nepaSupply} setNepaSupply={setNepaSupply} nepaSupplyReady={nepaSupplyReady}/>}/>
         <Route path="/vehicles" element={<VehiclesPage vehicles={vehicles} setVehicles={setVehicles} locations={locations} vehicleGroups={vehicleGroups} saveVehicleGroups={saveVehicleGroups} fuelLogs={fuelLogs} workOrders={workOrders} inspections={inspections} papers={papers} svcReminders={svcReminders} canEdit={canEdit} odoLog={odoLog} setOdoLog={setOdoLog}/>}/>
         <Route path="/snap" element={<div style={{maxWidth:500,margin:"20px auto"}}><MeterSnap generators={generators} setGenerators={setGenerators} odoLog={odoLog} setOdoLog={setOdoLog}/></div>}/>
-        <Route path="/generators" element={<GenPage generators={isStoreStaff?generators.filter(g=>g.loc===user?.store_location):generators} setGenerators={setGenerators} locations={locations} fuelLogs={fuelLogs} canEdit={canEdit} odoLog={odoLog} setOdoLog={setOdoLog} dieselReadings={dieselReadings}/>}/>
+        <Route path="/generators" element={<GenPage generators={isStoreStaff?generators.filter(g=>g.loc===user?.store_location):generators} setGenerators={setGenerators} locations={locations} fuelLogs={fuelLogs} canEdit={canEdit} odoLog={odoLog} setOdoLog={setOdoLog} dieselReadings={dieselReadings} meterChanges={meterChanges} setMeterChanges={setMeterChanges} meterChangesReady={meterChangesReady} isSuper={user?.role==="Super Admin"}/>}/>
         <Route path="/drivers" element={<DriversPage drivers={drivers} setDrivers={setDrivers} canEdit={canEdit}/>}/>
         <Route path="/fuel" element={<FuelPage docUploads={docUploads.fuel} fuelLogs={fuelLogs} setFuelLogs={setFuelLogs} vehicles={vehicles} generators={generators} canEdit={canEdit} odoLog={odoLog} setOdoLog={setOdoLog} vendors={vendors}/>}/>
         <Route path="/workorders" element={<WOPage docUploads={docUploads.wo} workOrders={workOrders} setWorkOrders={setWorkOrders} vehicles={vehicles} generators={generators} vendors={vendors} canEdit={canEdit}/>}/>
